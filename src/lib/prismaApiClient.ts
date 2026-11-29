@@ -485,6 +485,7 @@ export const recordSessionViaPrisma = (input: {
   developerNote: string
   manualReason?: string
   hourlyRate: number
+  clockDriftSeconds?: number
 }) =>
   postJson<{ ok: boolean; lineId?: string; timesheetId?: string; error?: string }>(
     '/api/prisma/sessions/record',

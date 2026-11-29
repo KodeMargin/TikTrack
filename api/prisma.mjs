@@ -3917,6 +3917,7 @@ async function handleRecordSession(body) {
 				startedAtUtc: new Date(startIso),
 				endedAtUtc: new Date(endIso),
 				monotonicDurationMs: netMinutes * 6e4,
+				clockDriftSeconds: Math.max(0, Math.round(body.clockDriftSeconds ?? 0)),
 				sessionNotes: body.developerNote,
 				manualReason: body.manualReason ?? null,
 				policyVersionId: policy.id
@@ -4467,7 +4468,8 @@ async function handleDesktopSubmitSession(body) {
 			workMode: body.workMode || "coding",
 			provenance: "desktop_timer",
 			developerNote: body.developerNote?.trim() || `Submitted from TikTrack Desktop Agent (${durationMinutes}m)`,
-			hourlyRate: 75
+			hourlyRate: 75,
+			clockDriftSeconds: body.clockDriftSeconds ?? 0
 		});
 	} catch (err) {
 		const msg = err instanceof Error ? err.message : String(err);

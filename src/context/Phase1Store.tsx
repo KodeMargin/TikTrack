@@ -371,6 +371,11 @@ interface ActiveTimerState {
   startedAtIso: string
   elapsedSeconds: number
   breakSeconds: number
+  accumulatedSeconds: number
+  accumulatedBreakSeconds: number
+  segmentStartedAtMs: number | null
+  lastTickAtMs: number | null
+  sleepGapSeconds: number
   isOfflineQueueActive: boolean
   queuedOfflineBatches: string[]
   sessionNote: string
@@ -700,6 +705,11 @@ function loadRecoveredTimerState(): ActiveTimerState {
     startedAtIso: new Date().toISOString(),
     elapsedSeconds: 0,
     breakSeconds: 0,
+    accumulatedSeconds: 0,
+    accumulatedBreakSeconds: 0,
+    segmentStartedAtMs: null,
+    lastTickAtMs: null,
+    sleepGapSeconds: 0,
     isOfflineQueueActive: false,
     queuedOfflineBatches: [],
     sessionNote: '',
@@ -710,12 +720,65 @@ function loadRecoveredTimerState(): ActiveTimerState {
     const raw = localStorage.getItem(TIMER_RECOVERY_STORAGE_KEY)
     if (!raw) return defaultState
     const parsed = JSON.parse(raw) as Partial<ActiveTimerState>
-    // Critical: A time-tracker must NEVER auto-tick on app start or page refresh.
-    // Time must only be tracked when the developer explicitly starts the timer.
+    const now = Date.now()
+    if (
+      parsed &&
+      (parsed.lifecycle === 'running' || parsed.lifecycle === 'on_break') &&
+      typeof parsed.segmentStartedAtMs === 'number' &&
+      parsed.segmentStartedAtMs > 0
+    ) {
+      const segDelta = Math.max(0, Math.floor((now - parsed.segmentStartedAtMs) / 1000))
+      const baseElapsed =
+        typeof parsed.accumulatedSeconds === 'number'
+          ? parsed.accumulatedSeconds
+          : (parsed.elapsedSeconds ?? 0)
+      const baseBreak =
+        typeof parsed.accumulatedBreakSeconds === 'number'
+          ? parsed.accumulatedBreakSeconds
+          : (parsed.breakSeconds ?? 0)
+      const gapSinceLastTick =
+        parsed.lifecycle === 'running' &&
+        typeof parsed.lastTickAtMs === 'number' &&
+        now - parsed.lastTickAtMs >= 120_000
+          ? Math.floor((now - parsed.lastTickAtMs) / 1000)
+          : 0
+      const recovered: ActiveTimerState = {
+        ...defaultState,
+        ...parsed,
+        isRunning: parsed.lifecycle === 'running',
+        lifecycle: parsed.lifecycle,
+        accumulatedSeconds: baseElapsed,
+        accumulatedBreakSeconds: baseBreak,
+        elapsedSeconds:
+          parsed.lifecycle === 'running' ? baseElapsed + segDelta : baseElapsed,
+        breakSeconds:
+          parsed.lifecycle === 'on_break' ? baseBreak + segDelta : baseBreak,
+        segmentStartedAtMs: parsed.segmentStartedAtMs,
+        lastTickAtMs: now,
+        sleepGapSeconds: (parsed.sleepGapSeconds ?? 0) + gapSinceLastTick,
+        recoveredFromCrash: true,
+      }
+      try {
+        localStorage.setItem(TIMER_RECOVERY_STORAGE_KEY, JSON.stringify(recovered))
+      } catch {
+        // Ignore storage errors
+      }
+      return recovered
+    }
     if (parsed && typeof parsed.elapsedSeconds === 'number' && parsed.elapsedSeconds > 0) {
       const recovered: ActiveTimerState = {
         ...defaultState,
         ...parsed,
+        accumulatedSeconds:
+          typeof parsed.accumulatedSeconds === 'number'
+            ? parsed.accumulatedSeconds
+            : parsed.elapsedSeconds,
+        accumulatedBreakSeconds:
+          typeof parsed.accumulatedBreakSeconds === 'number'
+            ? parsed.accumulatedBreakSeconds
+            : (parsed.breakSeconds ?? 0),
+        segmentStartedAtMs: null,
+        lastTickAtMs: null,
         isRunning: false,
         lifecycle: 'paused',
         recoveredFromCrash: true,
@@ -1076,17 +1139,38 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
     }
   }, [authChecking, sessionUserEmail])
 
-  // Live 1-second monotonic ticker + crash-recovery checkpoint (F1-022, F1-024)
+  // Sleep-safe wall-clock ticker + sleep-gap audit protection + crash-recovery checkpoint (F1-022, F1-024)
   useEffect(() => {
     if (timer.lifecycle !== 'running' && timer.lifecycle !== 'on_break') {
       return
     }
-    const intervalId = window.setInterval(() => {
+    const syncWallClock = () => {
+      const now = Date.now()
       setTimer((prev) => {
-        const updated = {
+        if (prev.lifecycle !== 'running' && prev.lifecycle !== 'on_break') {
+          return prev
+        }
+        const segStart = prev.segmentStartedAtMs ?? now
+        const segDelta = Math.max(0, Math.floor((now - segStart) / 1000))
+        const sleepGapAdd =
+          prev.lifecycle === 'running' &&
+          prev.lastTickAtMs !== null &&
+          now - prev.lastTickAtMs >= 120_000
+            ? Math.floor((now - prev.lastTickAtMs) / 1000)
+            : 0
+        const updated: ActiveTimerState = {
           ...prev,
-          elapsedSeconds: prev.lifecycle === 'running' ? prev.elapsedSeconds + 1 : prev.elapsedSeconds,
-          breakSeconds: prev.lifecycle === 'on_break' ? prev.breakSeconds + 1 : prev.breakSeconds,
+          segmentStartedAtMs: segStart,
+          lastTickAtMs: now,
+          sleepGapSeconds: prev.sleepGapSeconds + sleepGapAdd,
+          elapsedSeconds:
+            prev.lifecycle === 'running'
+              ? prev.accumulatedSeconds + segDelta
+              : prev.elapsedSeconds,
+          breakSeconds:
+            prev.lifecycle === 'on_break'
+              ? prev.accumulatedBreakSeconds + segDelta
+              : prev.breakSeconds,
         }
         try {
           localStorage.setItem(TIMER_RECOVERY_STORAGE_KEY, JSON.stringify(updated))
@@ -1095,9 +1179,19 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
         }
         return updated
       })
-    }, 1000)
+    }
 
-    return () => window.clearInterval(intervalId)
+    syncWallClock()
+    const intervalId = window.setInterval(syncWallClock, 1000)
+    const handleWakeOrFocus = () => syncWallClock()
+    document.addEventListener('visibilitychange', handleWakeOrFocus)
+    window.addEventListener('focus', handleWakeOrFocus)
+
+    return () => {
+      window.clearInterval(intervalId)
+      document.removeEventListener('visibilitychange', handleWakeOrFocus)
+      window.removeEventListener('focus', handleWakeOrFocus)
+    }
   }, [timer.lifecycle])
 
   // Sync Supabase Auth Session (F1-002) -> active session user
@@ -2878,11 +2972,42 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
   }
 
   function transitionTimer(nextState: SessionLifecycleState, note?: string) {
+    const now = Date.now()
     setTimer((prev) => {
-      const next = {
+      let nextAccElapsed = prev.accumulatedSeconds
+      let nextAccBreak = prev.accumulatedBreakSeconds
+      let nextSleepGap = prev.sleepGapSeconds
+
+      if (prev.lifecycle === 'running' && prev.segmentStartedAtMs !== null) {
+        const delta = Math.max(0, Math.floor((now - prev.segmentStartedAtMs) / 1000))
+        nextAccElapsed = prev.accumulatedSeconds + delta
+        if (prev.lastTickAtMs !== null && now - prev.lastTickAtMs >= 120_000) {
+          nextSleepGap += Math.floor((now - prev.lastTickAtMs) / 1000)
+        }
+      } else if (prev.lifecycle === 'on_break' && prev.segmentStartedAtMs !== null) {
+        const delta = Math.max(0, Math.floor((now - prev.segmentStartedAtMs) / 1000))
+        nextAccBreak = prev.accumulatedBreakSeconds + delta
+      }
+
+      const startsFresh =
+        nextState === 'running' &&
+        nextAccElapsed === 0 &&
+        nextAccBreak === 0 &&
+        prev.lifecycle !== 'running'
+      const entersTimedSegment = nextState === 'running' || nextState === 'on_break'
+
+      const next: ActiveTimerState = {
         ...prev,
         lifecycle: nextState,
         isRunning: nextState === 'running',
+        startedAtIso: startsFresh ? new Date(now).toISOString() : prev.startedAtIso,
+        accumulatedSeconds: nextAccElapsed,
+        accumulatedBreakSeconds: nextAccBreak,
+        elapsedSeconds: nextAccElapsed,
+        breakSeconds: nextAccBreak,
+        segmentStartedAtMs: entersTimedSegment ? now : null,
+        lastTickAtMs: entersTimedSegment ? now : null,
+        sleepGapSeconds: nextSleepGap,
         sessionNote: note ?? prev.sessionNote,
         recoveredFromCrash: false,
       }
@@ -2897,10 +3022,15 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
 
   function resetTimerClock() {
     setTimer((prev) => {
-      const next = {
+      const next: ActiveTimerState = {
         ...prev,
         elapsedSeconds: 0,
         breakSeconds: 0,
+        accumulatedSeconds: 0,
+        accumulatedBreakSeconds: 0,
+        segmentStartedAtMs: null,
+        lastTickAtMs: null,
+        sleepGapSeconds: 0,
         startedAtIso: new Date().toISOString(),
         recoveredFromCrash: false,
       }
@@ -2972,6 +3102,14 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
       timer.workMode === 'research' ||
       timer.workMode === 'meeting'
 
+    const sleepAuditSuffix =
+      timer.sleepGapSeconds >= 120
+        ? ` [Audit: Device slept/unobserved for ${Math.round(timer.sleepGapSeconds / 60)}m during active timer]`
+        : ''
+    const baseNote =
+      timer.sessionNote ||
+      `Completed ${netClaimedMinutes}m net (${breakMinutes}m break excluded) in ${timer.workMode} mode.`
+
     const newLine: TimesheetLineItem = {
       id: `tsl-${Date.now()}`,
       timesheetId: `ts-week-${activeTenant.id}`,
@@ -2996,26 +3134,25 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
       evidenceStatus: isDeepWork ? 'context_added' : 'observed',
       snapshotHourlyRate: rate.hourlyRate,
       rateLabel: rate.label,
-      developerNote:
-        timer.sessionNote ||
-        `Completed ${netClaimedMinutes}m net (${breakMinutes}m break excluded) in ${timer.workMode} mode.`,
+      developerNote: `${baseNote}${sleepAuditSuffix}`,
       disputeMessages: [],
       isLocked: false,
     }
 
+    const recordedSleepGapSeconds = timer.sleepGapSeconds
     setTimesheetLines((prev) => [newLine, ...prev])
     resetTimerClock()
     appendAudit(
       'WORK_SESSION_RECORDED',
       `timesheet_lines:${newLine.id}`,
-      `Recorded ${netClaimedMinutes}m net (${breakMinutes}m break excluded) in mode "${timer.workMode}" at $${rate.hourlyRate}/hr`
+      `Recorded ${netClaimedMinutes}m net (${breakMinutes}m break excluded) in mode "${timer.workMode}" at $${rate.hourlyRate}/hr${sleepAuditSuffix}`
     )
 
     if (prismaStatus.connected) {
       void recordSessionViaPrisma({
         tenantId: activeTenant.id,
         userId: activeUser.id,
-        projectId: timer.projectId,
+        projectId: targetProjectId,
         taskId: task.id,
         workDate,
         startTime,
@@ -3026,6 +3163,7 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
         provenance: 'desktop_timer',
         developerNote: newLine.developerNote,
         hourlyRate: rate.hourlyRate,
+        clockDriftSeconds: recordedSleepGapSeconds,
       })
     }
 

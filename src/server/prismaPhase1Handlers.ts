@@ -682,6 +682,7 @@ export async function handleRecordSession(body: {
   developerNote: string
   manualReason?: string
   hourlyRate: number
+  clockDriftSeconds?: number
 }) {
   if (!isValidUuid(body.tenantId) || !isValidUuid(body.userId) || !isValidUuid(body.projectId) || !isValidUuid(body.taskId)) {
     return { ok: false, error: 'Non-UUID fixture IDs; seed Supabase to persist.' }
@@ -719,6 +720,7 @@ export async function handleRecordSession(body: {
         startedAtUtc: new Date(startIso),
         endedAtUtc: new Date(endIso),
         monotonicDurationMs: netMinutes * 60000,
+        clockDriftSeconds: Math.max(0, Math.round(body.clockDriftSeconds ?? 0)),
         sessionNotes: body.developerNote,
         manualReason: body.manualReason ?? null,
         policyVersionId: policy.id,

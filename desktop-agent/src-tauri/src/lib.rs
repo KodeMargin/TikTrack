@@ -181,8 +181,10 @@ pub struct AgentRuntimeState {
     pub started_monotonic: Option<Instant>,
     pub started_wall_utc_epoch: Option<i64>,
     pub break_started_monotonic: Option<Instant>,
+    pub break_started_wall_utc_epoch: Option<i64>,
     pub accumulated_seconds: u64,
     pub break_seconds: u64,
+    pub sleep_gap_seconds: u64,
     pub foreground_category: String,
     pub privacy_pause_active: bool,
     pub excluded_apps: Vec<String>,
@@ -254,9 +256,15 @@ pub fn categorize_foreground_app(
 impl AgentRuntimeState {
     fn current_elapsed_seconds(&self) -> u64 {
         let live = if self.lifecycle == TimerLifecycle::Running {
-            self.started_monotonic
+            let mono_secs = self
+                .started_monotonic
                 .map(|t| t.elapsed().as_secs())
-                .unwrap_or(0)
+                .unwrap_or(0);
+            let wall_secs = self
+                .started_wall_utc_epoch
+                .map(|s| (Utc::now().timestamp() - s).max(0) as u64)
+                .unwrap_or(0);
+            mono_secs.max(wall_secs)
         } else {
             0
         };
@@ -265,9 +273,15 @@ impl AgentRuntimeState {
 
     fn current_break_seconds(&self) -> u64 {
         let live = if self.lifecycle == TimerLifecycle::OnBreak {
-            self.break_started_monotonic
+            let mono_secs = self
+                .break_started_monotonic
                 .map(|t| t.elapsed().as_secs())
-                .unwrap_or(0)
+                .unwrap_or(0);
+            let wall_secs = self
+                .break_started_wall_utc_epoch
+                .map(|s| (Utc::now().timestamp() - s).max(0) as u64)
+                .unwrap_or(0);
+            mono_secs.max(wall_secs)
         } else {
             0
         };
@@ -275,14 +289,47 @@ impl AgentRuntimeState {
     }
 
     fn current_clock_drift_seconds(&self) -> i64 {
-        if let (Some(mono), Some(wall_start)) =
+        let live_drift = if let (Some(mono), Some(wall_start)) =
             (self.started_monotonic, self.started_wall_utc_epoch)
         {
             let mono_secs = mono.elapsed().as_secs() as i64;
             let wall_secs = Utc::now().timestamp() - wall_start;
-            wall_secs - mono_secs
+            (wall_secs - mono_secs).max(0)
         } else {
             0
+        };
+        (self.sleep_gap_seconds as i64) + live_drift
+    }
+
+    fn flush_active_segment(&mut self) {
+        if self.lifecycle == TimerLifecycle::Running {
+            let mono_secs = self
+                .started_monotonic
+                .take()
+                .map(|t| t.elapsed().as_secs())
+                .unwrap_or(0);
+            let wall_secs = self
+                .started_wall_utc_epoch
+                .take()
+                .map(|s| (Utc::now().timestamp() - s).max(0) as u64)
+                .unwrap_or(0);
+            self.accumulated_seconds += mono_secs.max(wall_secs);
+            if wall_secs > mono_secs && (wall_secs - mono_secs) >= 120 {
+                self.sleep_gap_seconds += wall_secs - mono_secs;
+            }
+        }
+        if self.lifecycle == TimerLifecycle::OnBreak {
+            let mono_secs = self
+                .break_started_monotonic
+                .take()
+                .map(|t| t.elapsed().as_secs())
+                .unwrap_or(0);
+            let wall_secs = self
+                .break_started_wall_utc_epoch
+                .take()
+                .map(|s| (Utc::now().timestamp() - s).max(0) as u64)
+                .unwrap_or(0);
+            self.break_seconds += mono_secs.max(wall_secs);
         }
     }
 
@@ -865,6 +912,8 @@ fn logout_agent(
     guard.started_monotonic = None;
     guard.started_wall_utc_epoch = None;
     guard.break_started_monotonic = None;
+    guard.break_started_wall_utc_epoch = None;
+    guard.sleep_gap_seconds = 0;
     guard.accumulated_seconds = 0;
     guard.break_seconds = 0;
     guard.persist_auth();
@@ -985,17 +1034,7 @@ fn start_or_transition_session(
         }
     }
 
-    if guard.lifecycle == TimerLifecycle::Running {
-        if let Some(started) = guard.started_monotonic.take() {
-            guard.accumulated_seconds += started.elapsed().as_secs();
-        }
-        guard.started_wall_utc_epoch = None;
-    }
-    if guard.lifecycle == TimerLifecycle::OnBreak {
-        if let Some(started) = guard.break_started_monotonic.take() {
-            guard.break_seconds += started.elapsed().as_secs();
-        }
-    }
+    guard.flush_active_segment();
 
     if !project_id.trim().is_empty() {
         guard.project_id = project_id.clone();
@@ -1012,6 +1051,7 @@ fn start_or_transition_session(
                 guard.session_started_at_utc = Some(Utc::now().to_rfc3339());
                 guard.accumulated_seconds = 0;
                 guard.break_seconds = 0;
+                guard.sleep_gap_seconds = 0;
             }
             guard.started_monotonic = Some(Instant::now());
             guard.started_wall_utc_epoch = Some(Utc::now().timestamp());
@@ -1019,6 +1059,7 @@ fn start_or_transition_session(
         }
         TimerLifecycle::OnBreak => {
             guard.break_started_monotonic = Some(Instant::now());
+            guard.break_started_wall_utc_epoch = Some(Utc::now().timestamp());
             guard.lifecycle = TimerLifecycle::OnBreak;
         }
         TimerLifecycle::Paused => {
@@ -1032,6 +1073,7 @@ fn start_or_transition_session(
             guard.session_started_at_utc = None;
             guard.accumulated_seconds = 0;
             guard.break_seconds = 0;
+            guard.sleep_gap_seconds = 0;
             guard.lifecycle = TimerLifecycle::Idle;
         }
     }
@@ -1082,17 +1124,7 @@ async fn submit_completed_session(
             return Err("No assigned task selected.".to_string());
         }
 
-        if guard.lifecycle == TimerLifecycle::Running {
-            if let Some(started) = guard.started_monotonic.take() {
-                guard.accumulated_seconds += started.elapsed().as_secs();
-            }
-            guard.started_wall_utc_epoch = None;
-        }
-        if guard.lifecycle == TimerLifecycle::OnBreak {
-            if let Some(started) = guard.break_started_monotonic.take() {
-                guard.break_seconds += started.elapsed().as_secs();
-            }
-        }
+        guard.flush_active_segment();
 
         let elapsed_secs = guard.current_elapsed_seconds();
         if elapsed_secs == 0 {
@@ -1100,11 +1132,23 @@ async fn submit_completed_session(
         }
 
         let break_secs = guard.current_break_seconds();
+        let sleep_gap_secs = guard.sleep_gap_seconds;
         let ended_at_utc = Utc::now().to_rfc3339();
         let started_at_utc = guard
             .session_started_at_utc
             .clone()
             .unwrap_or_else(|| ended_at_utc.clone());
+        let final_note = if sleep_gap_secs >= 120 {
+            let mins = (sleep_gap_secs + 30) / 60;
+            let trimmed = developer_note.trim();
+            if trimmed.is_empty() {
+                format!("[Audit: Device slept/unobserved for {mins}m during active timer]")
+            } else {
+                format!("{trimmed} [Audit: Device slept/unobserved for {mins}m during active timer]")
+            }
+        } else {
+            developer_note
+        };
 
         let env = OfflineQueueEnvelope {
             id: Uuid::new_v4().to_string(),
@@ -1120,7 +1164,8 @@ async fn submit_completed_session(
                 "endedAtUtc": ended_at_utc,
                 "elapsedSeconds": elapsed_secs,
                 "breakSeconds": break_secs,
-                "developerNote": developer_note,
+                "clockDriftSeconds": sleep_gap_secs,
+                "developerNote": final_note,
                 "markTaskForReview": mark_task_for_review,
                 "submitTimesheet": submit_timesheet,
             }),
@@ -1133,6 +1178,7 @@ async fn submit_completed_session(
         guard.session_started_at_utc = None;
         guard.accumulated_seconds = 0;
         guard.break_seconds = 0;
+        guard.sleep_gap_seconds = 0;
         guard.persist_recovery_and_queue();
         sync_tray_label(&app, &guard);
 
@@ -1452,11 +1498,13 @@ pub fn run() {
                 started_monotonic: None,
                 started_wall_utc_epoch: None,
                 break_started_monotonic: None,
+                break_started_wall_utc_epoch: None,
                 accumulated_seconds: recovered
                     .as_ref()
                     .map(|r| r.accumulated_seconds)
                     .unwrap_or(0),
                 break_seconds: recovered.as_ref().map(|r| r.break_seconds).unwrap_or(0),
+                sleep_gap_seconds: 0,
                 foreground_category: "ide".to_string(),
                 privacy_pause_active: recovered
                     .as_ref()

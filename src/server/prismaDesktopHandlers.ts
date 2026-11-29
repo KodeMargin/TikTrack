@@ -450,6 +450,7 @@ export async function handleDesktopSubmitSession(body: {
   endedAtUtc?: string
   elapsedSeconds: number
   breakSeconds: number
+  clockDriftSeconds?: number
   developerNote?: string
   markTaskForReview?: boolean
   submitTimesheet?: boolean
@@ -582,6 +583,7 @@ export async function handleDesktopSubmitSession(body: {
           body.developerNote?.trim() ||
           `Submitted from TikTrack Desktop Agent (${durationMinutes}m)`,
         hourlyRate: 75,
+        clockDriftSeconds: body.clockDriftSeconds ?? 0,
       })
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
