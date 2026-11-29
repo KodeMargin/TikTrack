@@ -47,7 +47,7 @@ export function IssueListView({
   permissions: ProjectPermissions
   onSelectTask: (taskId: string) => void
   onUpdateTask: (taskId: string, patch: Partial<Omit<TaskRecord, 'id' | 'tenantId'>>) => void
-  onDeleteTask: (taskId: string) => void
+  onDeleteTask: (taskId: string) => Promise<boolean> | boolean | void
   onApproveTask: (task: TaskRecord) => void
   onLaunchTimer: (projectId: string, taskId: string, mode: WorkMode) => void
 }) {
@@ -129,9 +129,10 @@ export function IssueListView({
     setSelectedIds(new Set())
   }
 
-  function handleBulkDelete() {
+  async function handleBulkDelete() {
     if (!window.confirm(`Delete ${selectedIds.size} selected issue(s)?`)) return
-    selectedIds.forEach((id) => onDeleteTask(id))
+    const ids = Array.from(selectedIds)
+    await Promise.all(ids.map((id) => onDeleteTask(id)))
     setSelectedIds(new Set())
   }
 

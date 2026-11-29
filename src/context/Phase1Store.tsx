@@ -502,7 +502,7 @@ interface Phase1StoreContextValue {
       sprintId?: string | null
     }[]
   ) => void
-  deleteTask: (taskId: string) => { ok: boolean; message: string }
+  deleteTask: (taskId: string) => Promise<{ ok: boolean; message: string }>
   updateTaskStatus: (taskId: string, status: TaskRecord['status']) => void
   assignTaskMembers: (taskId: string, memberIds: string[]) => void
   addTaskAttachment: (taskId: string, fileName: string) => void
@@ -2580,23 +2580,28 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  function deleteTask(taskId: string): { ok: boolean; message: string } {
+  async function deleteTask(taskId: string): Promise<{ ok: boolean; message: string }> {
     const target = tasks.find((t) => t.id === taskId)
     if (!target) return { ok: false, message: 'Task not found' }
+
+    if (prismaStatus.connected) {
+      const res = await deleteTaskViaPrisma({ taskId })
+      if (!res?.ok) {
+        return {
+          ok: false,
+          message:
+            res?.error ??
+            `Failed to delete task ${target.code}. Please try again.`,
+        }
+      }
+    }
+
     setTasks((prev) =>
       prev
         .filter((t) => t.id !== taskId)
         .map((t) => (t.parentTaskId === taskId ? { ...t, parentTaskId: undefined } : t))
     )
     appendAudit('TASK_DELETED', `tasks:${target.code}`, `Deleted task ${target.title}`)
-    if (prismaStatus.connected) {
-      void deleteTaskViaPrisma({ taskId }).then((res) => {
-        if (res && !res.ok) {
-          // Restore task if DB rejected deletion (e.g. FK restrict due to logged time segments)
-          setTasks((prev) => (prev.some((t) => t.id === target.id) ? prev : [...prev, target]))
-        }
-      })
-    }
     return { ok: true, message: `Task ${target.code} deleted successfully.` }
   }
 

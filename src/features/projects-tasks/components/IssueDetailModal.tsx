@@ -58,7 +58,7 @@ export function IssueDetailModal({
   onClose: () => void
   onSelectTask: (taskId: string) => void
   onUpdateTask: (taskId: string, patch: Partial<Omit<TaskRecord, 'id' | 'tenantId'>>) => void
-  onDeleteTask: (taskId: string) => void
+  onDeleteTask: (taskId: string) => Promise<boolean> | boolean | void
   onAssignMembers: (taskId: string, memberIds: string[]) => void
   onAddAttachment: (taskId: string, urlOrFile: string) => void
   onAddNote: (taskId: string, content: string) => void
@@ -85,6 +85,7 @@ export function IssueDetailModal({
   const [labelDraft, setLabelDraft] = useState('')
   const [activityTab, setActivityTab] = useState<'comments' | 'worklogs' | 'history'>('comments')
   const [copiedKey, setCopiedKey] = useState(false)
+  const [deleting, setDeleting] = useState(false)
 
   useEffect(() => {
     function handleEsc(e: KeyboardEvent) {
@@ -258,11 +259,18 @@ export function IssueDetailModal({
               <button
                 type="button"
                 title="Delete issue"
-                onClick={() => {
-                  onDeleteTask(task.id)
-                  onClose()
+                disabled={deleting}
+                onClick={async () => {
+                  if (deleting) return
+                  setDeleting(true)
+                  try {
+                    const deleted = await onDeleteTask(task.id)
+                    if (deleted !== false) onClose()
+                  } finally {
+                    setDeleting(false)
+                  }
                 }}
-                className="p-1.5 rounded-lg text-zinc-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/60 dark:hover:text-rose-300 transition cursor-pointer"
+                className="p-1.5 rounded-lg text-zinc-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/60 dark:hover:text-rose-300 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
                   <path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />

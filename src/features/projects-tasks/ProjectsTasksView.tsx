@@ -269,9 +269,10 @@ export function ProjectsTasksView({
     })
   }
 
-  function handleDeleteTaskWithFeedback(taskId: string) {
-    const res = deleteTask(taskId)
+  async function handleDeleteTaskWithFeedback(taskId: string): Promise<boolean> {
+    const res = await deleteTask(taskId)
     notifyFeedback(res)
+    return res.ok
   }
 
   const showFilterBar =
