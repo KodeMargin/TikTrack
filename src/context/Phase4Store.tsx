@@ -157,6 +157,7 @@ export function Phase4StoreProvider({ children }: { children: ReactNode }) {
   const {
     activeTenant,
     activeUser,
+    isSuperAdminSession,
     members,
     projects,
     tasks,
@@ -335,14 +336,19 @@ export function Phase4StoreProvider({ children }: { children: ReactNode }) {
     webhookDeliveries.length,
   ])
 
+  const isSuperAdmin = activeUser.role === 'super_admin' || isSuperAdminSession
+  const effectivePlanSpec = isSuperAdmin
+    ? PHASE4_PLAN_CATALOG.enterprise
+    : PHASE4_PLAN_CATALOG[subscription.planTier]
+
   const quotaReport = useMemo(
     () =>
       evaluateUsageQuotas(
-        subscription.planTier,
+        isSuperAdmin ? 'enterprise' : subscription.planTier,
         usageSnapshot,
         subscription.seatLimitOverride
       ),
-    [subscription.planTier, subscription.seatLimitOverride, usageSnapshot]
+    [isSuperAdmin, subscription.planTier, subscription.seatLimitOverride, usageSnapshot]
   )
 
   const whiteLabelBranding = useMemo<WhiteLabelBrandingConfig>(() => {
@@ -488,8 +494,7 @@ export function Phase4StoreProvider({ children }: { children: ReactNode }) {
     ok: boolean
     message: string
   } {
-    const spec = PHASE4_PLAN_CATALOG[subscription.planTier]
-    if (!spec.whiteLabelEnabled) {
+    if (!effectivePlanSpec.whiteLabelEnabled) {
       return {
         ok: false,
         message: `Custom workspace branding requires the Agency or Enterprise plan (currently on ${subscription.planTier}).`,
@@ -517,7 +522,7 @@ export function Phase4StoreProvider({ children }: { children: ReactNode }) {
     if (!input.name.trim() || input.scopes.length === 0) {
       return { ok: false, message: 'Provide a key name and at least one scope.' }
     }
-    const maxRateLimit = PHASE4_PLAN_CATALOG[subscription.planTier].apiRateLimitPerMin
+    const maxRateLimit = effectivePlanSpec.apiRateLimitPerMin
     const effectiveRateLimit = Math.max(1, Math.min(input.rateLimitPerMin, maxRateLimit))
     const { plaintextKey, record } = await generateScopedApiKey({
       tenantId: activeTenant.id,
@@ -646,7 +651,7 @@ export function Phase4StoreProvider({ children }: { children: ReactNode }) {
     targetUrl: string
     subscribedEvents: OutboundWebhookEventType[]
   }) {
-    if (!PHASE4_PLAN_CATALOG[subscription.planTier].outboundWebhooksEnabled) {
+    if (!effectivePlanSpec.outboundWebhooksEnabled) {
       return {
         ok: false,
         message: `Outbound Webhooks require the Team plan or higher (currently on ${subscription.planTier.toUpperCase()}).`,
@@ -698,7 +703,7 @@ export function Phase4StoreProvider({ children }: { children: ReactNode }) {
     eventType: OutboundWebhookEventType
     payloadData?: Record<string, unknown>
   }) {
-    if (!PHASE4_PLAN_CATALOG[subscription.planTier].outboundWebhooksEnabled) {
+    if (!effectivePlanSpec.outboundWebhooksEnabled) {
       return {
         ok: false,
         message: `Outbound Webhooks require the Team plan or higher (currently on ${subscription.planTier.toUpperCase()}).`,
@@ -788,14 +793,13 @@ export function Phase4StoreProvider({ children }: { children: ReactNode }) {
     const existing = connectors.find((c) => c.provider === input.provider)
     const nextStatus = existing?.status === 'connected' ? 'disconnected' : 'connected'
     if (nextStatus === 'connected') {
-      const planSpec = PHASE4_PLAN_CATALOG[subscription.planTier]
-      if (input.category === 'accounting' && !planSpec.accountingConnectorsEnabled) {
+      if (input.category === 'accounting' && !effectivePlanSpec.accountingConnectorsEnabled) {
         return {
           ok: false,
           message: `${input.displayName} requires the Agency or Enterprise plan (currently on ${subscription.planTier.toUpperCase()}).`,
         }
       }
-      if (input.category === 'external_pm' && !planSpec.externalPmEnabled) {
+      if (input.category === 'external_pm' && !effectivePlanSpec.externalPmEnabled) {
         return {
           ok: false,
           message: `${input.displayName} requires the Team plan or higher (currently on ${subscription.planTier.toUpperCase()}).`,

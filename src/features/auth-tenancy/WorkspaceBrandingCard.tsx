@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { notifyFeedback } from '@/lib/notify'
+import { usePhase1Store } from '@/context/Phase1Store'
 import { usePhase4Store } from '@/context/Phase4Store'
 import { PHASE4_PLAN_CATALOG } from '@/lib/phase4/saasBilling'
 
@@ -9,11 +10,15 @@ const INPUT_CLS =
 const LABEL_CLS = 'block text-[11px] font-semibold text-zinc-600 dark:text-zinc-400 mb-1'
 
 export function WorkspaceBrandingCard() {
+  const { activeUser, isSuperAdminSession } = usePhase1Store()
   const { subscription, whiteLabelBranding, updateWhiteLabelBranding } = usePhase4Store()
   const [brandDraft, setBrandDraft] = useState(() => whiteLabelBranding)
   const setNotice = notifyFeedback
 
-  const currentPlanSpec = PHASE4_PLAN_CATALOG[subscription.planTier]
+  const isSuperAdmin = activeUser.role === 'super_admin' || isSuperAdminSession
+  const currentPlanSpec = isSuperAdmin
+    ? PHASE4_PLAN_CATALOG.enterprise
+    : PHASE4_PLAN_CATALOG[subscription.planTier]
 
   return (
     <div className="rounded-2xl bg-white dark:bg-[#131319] ring-1 ring-zinc-950/[0.06] dark:ring-white/[0.08] shadow-sm p-5 space-y-4">

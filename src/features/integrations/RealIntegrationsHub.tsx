@@ -64,8 +64,11 @@ export function RealIntegrationsHub({
     syncCalendarMeeting,
   } = usePhase4Store()
 
-  const planSpec = PHASE4_PLAN_CATALOG[subscription.planTier]
+  const planSpec = isPlatformAdmin
+    ? PHASE4_PLAN_CATALOG.enterprise
+    : PHASE4_PLAN_CATALOG[subscription.planTier]
   const isConnectorLockedByPlan = (cat: ConnectorCategory): boolean => {
+    if (isPlatformAdmin) return false
     if (cat === 'pm') return !planSpec.externalPmEnabled
     if (cat === 'git') return !planSpec.githubIdeEnabled
     return false

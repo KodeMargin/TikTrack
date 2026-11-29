@@ -116,6 +116,7 @@ export function Phase3StoreProvider({ children }: { children: ReactNode }) {
   const {
     activeTenant,
     activeUser,
+    isSuperAdminSession,
     members,
     tasks,
     contractPolicy,
@@ -168,7 +169,9 @@ export function Phase3StoreProvider({ children }: { children: ReactNode }) {
     setAllDisputes(phase3Bootstrap?.disputes ?? [])
   }
 
+  const isSuperAdmin = activeUser.role === 'super_admin' || isSuperAdminSession
   const planAllowsAi =
+    isSuperAdmin ||
     PHASE4_PLAN_CATALOG[activeTenant.planTier || 'starter'].aiAssistanceAvailable
 
   const aiEnabled =

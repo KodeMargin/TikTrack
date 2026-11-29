@@ -531,10 +531,15 @@ function DevProofShell() {
   }, [sessionUserEmail, activeUser.id])
 
   useEffect(() => {
-    if (bootstrapLoaded && !authChecking && !hasWorkspace) {
+    if (
+      bootstrapLoaded &&
+      !authChecking &&
+      (!isSupabaseAuthConfigured || Boolean(sessionUserEmail)) &&
+      !hasWorkspace
+    ) {
       setOnboardingActive(true)
     }
-  }, [bootstrapLoaded, authChecking, hasWorkspace])
+  }, [bootstrapLoaded, authChecking, isSupabaseAuthConfigured, sessionUserEmail, hasWorkspace])
 
   useEffect(() => {
     if (!sessionUserEmail) {

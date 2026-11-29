@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { usePhase1Store } from '@/context/Phase1Store'
 import { usePhase4Store } from '@/context/Phase4Store'
 import { PHASE4_PLAN_CATALOG } from '@/lib/phase4/saasBilling'
 import type {
@@ -37,6 +38,8 @@ export function PublicApiAndWebhooksPanel({
 }: {
   onFeedback?: (msg: { ok: boolean; text: string }) => void
 }) {
+  const { activeUser, isSuperAdminSession } = usePhase1Store()
+  const isSuperAdmin = activeUser.role === 'super_admin' || isSuperAdminSession
   const {
     subscription,
     apiKeys,
@@ -49,8 +52,10 @@ export function PublicApiAndWebhooksPanel({
     dispatchTestOutboundWebhook,
   } = usePhase4Store()
 
-  const planSpec = PHASE4_PLAN_CATALOG[subscription.planTier]
-  const webhooksAllowed = planSpec.outboundWebhooksEnabled
+  const planSpec = isSuperAdmin
+    ? PHASE4_PLAN_CATALOG.enterprise
+    : PHASE4_PLAN_CATALOG[subscription.planTier]
+  const webhooksAllowed = isSuperAdmin || planSpec.outboundWebhooksEnabled
 
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [keyName, setKeyName] = useState('CI / ERP Sync Key')

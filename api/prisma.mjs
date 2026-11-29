@@ -1560,7 +1560,13 @@ async function getTenantPlanEntitlement(tenantId) {
 		effectiveMaxSeats: sub?.seatLimitOverride && sub.seatLimitOverride > 0 ? sub.seatLimitOverride : spec.maxSeats
 	};
 }
-async function checkSeatQuota(tenantId) {
+async function checkSeatQuota(tenantId, isSuperAdmin = false) {
+	if (isSuperAdmin) return {
+		allowed: true,
+		planTier: "enterprise",
+		used: 0,
+		limit: PHASE4_PLAN_CATALOG.enterprise.maxSeats
+	};
 	const { planTier, effectiveMaxSeats } = await getTenantPlanEntitlement(tenantId);
 	if (!isValidUuid(tenantId)) return {
 		allowed: true,
@@ -1586,7 +1592,13 @@ async function checkSeatQuota(tenantId) {
 		limit: effectiveMaxSeats
 	};
 }
-async function checkProjectQuota(tenantId) {
+async function checkProjectQuota(tenantId, isSuperAdmin = false) {
+	if (isSuperAdmin) return {
+		allowed: true,
+		planTier: "enterprise",
+		used: 0,
+		limit: PHASE4_PLAN_CATALOG.enterprise.maxActiveProjects
+	};
 	const { planTier, spec } = await getTenantPlanEntitlement(tenantId);
 	if (!isValidUuid(tenantId)) return {
 		allowed: true,
@@ -1612,9 +1624,14 @@ async function checkProjectQuota(tenantId) {
 		limit: spec.maxActiveProjects
 	};
 }
-async function checkFeatureEntitlement(tenantId, feature) {
-	const { planTier, spec } = await getTenantPlanEntitlement(tenantId);
+async function checkFeatureEntitlement(tenantId, feature, isSuperAdmin = false) {
 	const meta = FEATURE_META[feature];
+	if (isSuperAdmin) return {
+		allowed: true,
+		planTier: "enterprise",
+		requiredPlan: meta.requiredPlan
+	};
+	const { planTier, spec } = await getTenantPlanEntitlement(tenantId);
 	if (!Boolean(spec[meta.flag])) return {
 		allowed: false,
 		planTier,
@@ -1635,7 +1652,11 @@ function getConnectorRequiredFeature(provider, category) {
 	if (c === "git" || p === "github" || p === "gitlab" || p === "bitbucket") return "github_ide";
 	return null;
 }
-async function checkConnectorEntitlement(tenantId, provider, category) {
+async function checkConnectorEntitlement(tenantId, provider, category, isSuperAdmin = false) {
+	if (isSuperAdmin) return {
+		allowed: true,
+		planTier: "enterprise"
+	};
 	const requiredFeature = getConnectorRequiredFeature(provider, category);
 	if (!requiredFeature) {
 		const { planTier } = await getTenantPlanEntitlement(tenantId);
@@ -1644,7 +1665,7 @@ async function checkConnectorEntitlement(tenantId, provider, category) {
 			planTier
 		};
 	}
-	return checkFeatureEntitlement(tenantId, requiredFeature);
+	return checkFeatureEntitlement(tenantId, requiredFeature, isSuperAdmin);
 }
 // src/server/prismaPhase4Handlers.ts
 /**
@@ -6489,7 +6510,7 @@ async function handlePrismaApiRequest(req, res) {
 				ok: false,
 				error: "Valid tenantId, name, and email are required."
 			});
-			const seatQuota = await checkSeatQuota(body.tenantId);
+			const seatQuota = await checkSeatQuota(body.tenantId, Boolean(actor?.isSuperAdmin));
 			if (!seatQuota.allowed) return sendJson(res, 403, {
 				ok: false,
 				error: seatQuota.error
@@ -6778,7 +6799,7 @@ async function handlePrismaApiRequest(req, res) {
 				ok: false,
 				error: "Non-UUID tenant ID"
 			});
-			const projectQuota = await checkProjectQuota(body.tenantId);
+			const projectQuota = await checkProjectQuota(body.tenantId, Boolean(actor?.isSuperAdmin));
 			if (!projectQuota.allowed) return sendJson(res, 403, {
 				ok: false,
 				error: projectQuota.error
@@ -7500,7 +7521,7 @@ async function handlePrismaApiRequest(req, res) {
 		if (req.method === "PATCH" && url.startsWith("/api/prisma/phase3/tenant-ai")) {
 			const body = await readJsonBody(req);
 			if (body.aiEnabled) {
-				const aiGate = await checkFeatureEntitlement(body.tenantId, "ai_assistance");
+				const aiGate = await checkFeatureEntitlement(body.tenantId, "ai_assistance", Boolean(actor?.isSuperAdmin));
 				if (!aiGate.allowed) return sendJson(res, 403, {
 					ok: false,
 					error: aiGate.error
@@ -7537,7 +7558,7 @@ async function handlePrismaApiRequest(req, res) {
 		}
 		if (req.method === "PATCH" && url.startsWith("/api/prisma/phase4/branding")) {
 			const body = await readJsonBody(req);
-			const brandingGate = await checkFeatureEntitlement(body.tenantId, "white_label");
+			const brandingGate = await checkFeatureEntitlement(body.tenantId, "white_label", Boolean(actor?.isSuperAdmin));
 			if (!brandingGate.allowed) return sendJson(res, 403, {
 				ok: false,
 				error: brandingGate.error
@@ -7548,7 +7569,7 @@ async function handlePrismaApiRequest(req, res) {
 		if (req.method === "POST" && url.startsWith("/api/prisma/phase4/api-keys")) return sendJson(res, 201, await handleCreateApiKeyPrisma(await readJsonBody(req)));
 		if (req.method === "POST" && url.startsWith("/api/prisma/phase4/webhooks/deliver")) {
 			const body = await readJsonBody(req);
-			const whGate = await checkFeatureEntitlement(body.tenantId, "outbound_webhooks");
+			const whGate = await checkFeatureEntitlement(body.tenantId, "outbound_webhooks", Boolean(actor?.isSuperAdmin));
 			if (!whGate.allowed) return sendJson(res, 403, {
 				ok: false,
 				error: whGate.error
@@ -7557,7 +7578,7 @@ async function handlePrismaApiRequest(req, res) {
 		}
 		if (req.method === "POST" && url.startsWith("/api/prisma/phase4/webhooks")) {
 			const body = await readJsonBody(req);
-			const whGate = await checkFeatureEntitlement(body.tenantId, "outbound_webhooks");
+			const whGate = await checkFeatureEntitlement(body.tenantId, "outbound_webhooks", Boolean(actor?.isSuperAdmin));
 			if (!whGate.allowed) return sendJson(res, 403, {
 				ok: false,
 				error: whGate.error
@@ -7567,7 +7588,7 @@ async function handlePrismaApiRequest(req, res) {
 		if (req.method === "POST" && url.startsWith("/api/prisma/phase4/connectors")) {
 			const body = await readJsonBody(req);
 			if (body.status === "connected") {
-				const connGate = await checkConnectorEntitlement(body.tenantId, body.provider, body.category);
+				const connGate = await checkConnectorEntitlement(body.tenantId, body.provider, body.category, Boolean(actor?.isSuperAdmin));
 				if (!connGate.allowed) return sendJson(res, 403, {
 					ok: false,
 					error: connGate.error
@@ -7579,7 +7600,7 @@ async function handlePrismaApiRequest(req, res) {
 		if (req.method === "POST" && url.startsWith("/api/prisma/phase4/portable-reports")) return sendJson(res, 201, await handleCreatePortableReportPrisma(await readJsonBody(req)));
 		if (req.method === "POST" && url.startsWith("/api/prisma/integrations/connect")) {
 			const body = await readJsonBody(req);
-			const connGate = await checkConnectorEntitlement(body.tenantId, body.provider);
+			const connGate = await checkConnectorEntitlement(body.tenantId, body.provider, void 0, Boolean(actor?.isSuperAdmin));
 			if (!connGate.allowed) return sendJson(res, 403, {
 				ok: false,
 				error: connGate.error
@@ -7598,7 +7619,7 @@ async function handlePrismaApiRequest(req, res) {
 		}
 		if (req.method === "POST" && url.startsWith("/api/prisma/integrations/webhook-dispatch")) {
 			const body = await readJsonBody(req);
-			const whGate = await checkFeatureEntitlement(body.tenantId, "outbound_webhooks");
+			const whGate = await checkFeatureEntitlement(body.tenantId, "outbound_webhooks", Boolean(actor?.isSuperAdmin));
 			if (!whGate.allowed) return sendJson(res, 403, {
 				ok: false,
 				error: whGate.error

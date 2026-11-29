@@ -827,6 +827,7 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
   const [phase4Bootstrap, setPhase4Bootstrap] =
     useState<PrismaPhase4BootstrapPayload | null>(null)
   const [bootstrapLoaded, setBootstrapLoaded] = useState(false)
+  const [bootstrappedEmail, setBootstrappedEmail] = useState<string | null | undefined>(undefined)
   const [prismaStatus, setPrismaStatus] = useState<PrismaConnectionStatus>({
     connected: false,
     configured: false,
@@ -1045,24 +1046,30 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
   }
 
   async function refreshPrismaConnection() {
+    const targetEmail = sessionUserEmail
     const payload = await fetchPrismaBootstrap()
     if (!payload) {
+      setBootstrappedEmail(targetEmail)
       setBootstrapLoaded(true)
       return
     }
     applyBootstrapPayload(payload)
+    setBootstrappedEmail(targetEmail)
   }
 
   useEffect(() => {
     if (authChecking) return
     let active = true
+    const targetEmail = sessionUserEmail
     void fetchPrismaBootstrap().then((payload) => {
       if (!active) return
       if (!payload) {
+        setBootstrappedEmail(targetEmail)
         setBootstrapLoaded(true)
         return
       }
       applyBootstrapPayload(payload)
+      setBootstrappedEmail(targetEmail)
     })
     return () => {
       active = false
@@ -1190,7 +1197,9 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
     accessibleTenants.find((t) => t.id === activeTenantId) ??
     accessibleTenants[0] ??
     EMPTY_TENANT_PLACEHOLDER
-  const activeEntitlement = PLAN_ENTITLEMENTS[activeTenant.planTier]
+  const activeEntitlement = isSuperAdminSession
+    ? PLAN_ENTITLEMENTS.enterprise
+    : PLAN_ENTITLEMENTS[activeTenant.planTier]
 
   const tenantMembers = normalizedMembers.filter((m) => m.tenantId === activeTenant.id)
 
@@ -4151,7 +4160,7 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
         markNotificationRead,
         auditLogs: auditLogs.filter((a) => a.tenantId === activeTenant.id),
         prismaStatus,
-        bootstrapLoaded,
+        bootstrapLoaded: bootstrapLoaded && bootstrappedEmail === sessionUserEmail,
         hasWorkspace,
         phase2Bootstrap,
         phase3Bootstrap,

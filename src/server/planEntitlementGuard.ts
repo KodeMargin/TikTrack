@@ -142,13 +142,24 @@ export async function getTenantPlanEntitlement(tenantId: string): Promise<{
   return { planTier, spec, effectiveMaxSeats }
 }
 
-export async function checkSeatQuota(tenantId: string): Promise<{
+export async function checkSeatQuota(
+  tenantId: string,
+  isSuperAdmin = false
+): Promise<{
   allowed: boolean
   planTier: SaasPlanTier
   used: number
   limit: number
   error?: string
 }> {
+  if (isSuperAdmin) {
+    return {
+      allowed: true,
+      planTier: 'enterprise',
+      used: 0,
+      limit: PHASE4_PLAN_CATALOG.enterprise.maxSeats,
+    }
+  }
   const { planTier, effectiveMaxSeats } = await getTenantPlanEntitlement(tenantId)
   if (!isValidUuid(tenantId)) {
     return { allowed: true, planTier, used: 0, limit: effectiveMaxSeats }
@@ -174,13 +185,24 @@ export async function checkSeatQuota(tenantId: string): Promise<{
   return { allowed: true, planTier, used, limit: effectiveMaxSeats }
 }
 
-export async function checkProjectQuota(tenantId: string): Promise<{
+export async function checkProjectQuota(
+  tenantId: string,
+  isSuperAdmin = false
+): Promise<{
   allowed: boolean
   planTier: SaasPlanTier
   used: number
   limit: number
   error?: string
 }> {
+  if (isSuperAdmin) {
+    return {
+      allowed: true,
+      planTier: 'enterprise',
+      used: 0,
+      limit: PHASE4_PLAN_CATALOG.enterprise.maxActiveProjects,
+    }
+  }
   const { planTier, spec } = await getTenantPlanEntitlement(tenantId)
   if (!isValidUuid(tenantId)) {
     return { allowed: true, planTier, used: 0, limit: spec.maxActiveProjects }
@@ -208,15 +230,19 @@ export async function checkProjectQuota(tenantId: string): Promise<{
 
 export async function checkFeatureEntitlement(
   tenantId: string,
-  feature: GatedFeatureKey
+  feature: GatedFeatureKey,
+  isSuperAdmin = false
 ): Promise<{
   allowed: boolean
   planTier: SaasPlanTier
   requiredPlan: string
   error?: string
 }> {
-  const { planTier, spec } = await getTenantPlanEntitlement(tenantId)
   const meta = FEATURE_META[feature]
+  if (isSuperAdmin) {
+    return { allowed: true, planTier: 'enterprise', requiredPlan: meta.requiredPlan }
+  }
+  const { planTier, spec } = await getTenantPlanEntitlement(tenantId)
   const allowed = Boolean(spec[meta.flag])
 
   if (!allowed) {
@@ -263,17 +289,21 @@ export function getConnectorRequiredFeature(
 export async function checkConnectorEntitlement(
   tenantId: string,
   provider: string,
-  category?: string
+  category?: string,
+  isSuperAdmin = false
 ): Promise<{
   allowed: boolean
   planTier: SaasPlanTier
   requiredPlan?: string
   error?: string
 }> {
+  if (isSuperAdmin) {
+    return { allowed: true, planTier: 'enterprise' }
+  }
   const requiredFeature = getConnectorRequiredFeature(provider, category)
   if (!requiredFeature) {
     const { planTier } = await getTenantPlanEntitlement(tenantId)
     return { allowed: true, planTier }
   }
-  return checkFeatureEntitlement(tenantId, requiredFeature)
+  return checkFeatureEntitlement(tenantId, requiredFeature, isSuperAdmin)
 }

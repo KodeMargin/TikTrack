@@ -1,3 +1,4 @@
+import { usePhase1Store } from '@/context/Phase1Store'
 import { usePhase4Store } from '@/context/Phase4Store'
 import { PHASE4_PLAN_CATALOG } from '@/lib/phase4/saasBilling'
 
@@ -5,8 +6,12 @@ const CARD_CLS =
   'rounded-2xl bg-white dark:bg-[#131319] ring-1 ring-zinc-950/[0.06] dark:ring-white/[0.08] shadow-sm p-5'
 
 export function UsageAndReceiptsPanel() {
+  const { activeUser, isSuperAdminSession } = usePhase1Store()
   const { subscription, saasInvoices, usageSnapshot, quotaReport } = usePhase4Store()
-  const currentPlanSpec = PHASE4_PLAN_CATALOG[subscription.planTier]
+  const isSuperAdmin = activeUser.role === 'super_admin' || isSuperAdminSession
+  const currentPlanSpec = isSuperAdmin
+    ? PHASE4_PLAN_CATALOG.enterprise
+    : PHASE4_PLAN_CATALOG[subscription.planTier]
 
   return (
     <div className="space-y-6">
@@ -18,10 +23,10 @@ export function UsageAndReceiptsPanel() {
           </div>
           <div className="mt-1.5 flex items-center gap-2">
             <span className="text-lg font-bold text-zinc-900 dark:text-white">
-              {currentPlanSpec.displayName}
+              {isSuperAdmin ? 'Super Admin (Free)' : currentPlanSpec.displayName}
             </span>
             <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold capitalize text-emerald-700 dark:text-emerald-300">
-              {subscription.status}
+              {isSuperAdmin ? 'Complimentary' : subscription.status}
             </span>
           </div>
         </div>
