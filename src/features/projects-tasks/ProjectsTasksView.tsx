@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { notifyFeedback } from '@/lib/notify'
 import {
   usePhase1Store,
@@ -583,11 +584,12 @@ export function ProjectsTasksView({
       )}
 
       {/* Smart Delete / Archive Modal for Tasks with Logged Time */}
-      {pendingDeletePrompt && (
-        <div
-          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 backdrop-blur-xs p-4"
-          onClick={() => !deleteActionBusy && setPendingDeletePrompt(null)}
-        >
+      {pendingDeletePrompt &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[80] flex items-center justify-center bg-black/50 backdrop-blur-xs p-4"
+            onClick={() => !deleteActionBusy && setPendingDeletePrompt(null)}
+          >
           <div
             className="w-full max-w-md rounded-2xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#14141c] shadow-2xl p-5 space-y-4 text-xs"
             onClick={(e) => e.stopPropagation()}
@@ -686,8 +688,9 @@ export function ProjectsTasksView({
               </div>
             )}
           </div>
-        </div>
-      )}
+        </div>,
+          document.body
+        )}
     </div>
   )
 }
