@@ -693,12 +693,18 @@ export async function handleRecordSession(body: {
   const isDeepWork = ['thinking', 'design', 'research', 'meeting'].includes(body.workMode)
 
   const result = await prisma.$transaction(async (tx) => {
-    const policy = await tx.policyVersion.findFirst({
+    let policy = await tx.policyVersion.findFirst({
       where: { tenantId: body.tenantId },
       orderBy: { effectiveFrom: 'desc' },
     })
     if (!policy) {
-      throw new Error('No active policy_version found for tenant.')
+      policy = await tx.policyVersion.create({
+        data: {
+          tenantId: body.tenantId,
+          versionCode: 'v1.0',
+          summaryMarkdown: 'Default privacy-first engineering time tracking policy.',
+        },
+      })
     }
 
     const session = await tx.workSession.create({

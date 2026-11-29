@@ -373,7 +373,10 @@ export async function handleDesktopFetchTasks(params: {
     where: {
       tenantId_userId: { tenantId: params.tenantId, userId: params.userId },
     },
-    include: { roleGrants: true },
+    include: {
+      roleGrants: true,
+      user: { select: { email: true } },
+    },
   })
 
   if (!membership) {
@@ -392,11 +395,19 @@ export async function handleDesktopFetchTasks(params: {
     }
   }
 
+  const userEmail = membership.user?.email?.toLowerCase().trim()
   const dbTasks = await prisma.task.findMany({
     where: {
       tenantId: params.tenantId,
       assignments: {
-        some: { userId: params.userId },
+        some: userEmail
+          ? {
+              OR: [
+                { userId: params.userId },
+                { user: { email: { equals: userEmail, mode: 'insensitive' } } },
+              ],
+            }
+          : { userId: params.userId },
       },
     },
     include: {
@@ -460,7 +471,10 @@ export async function handleDesktopSubmitSession(body: {
     where: {
       tenantId_userId: { tenantId: body.tenantId, userId: body.userId },
     },
-    include: { roleGrants: true },
+    include: {
+      roleGrants: true,
+      user: { select: { email: true } },
+    },
   })
   if (!membership || membership.status !== 'active') {
     return {
@@ -470,11 +484,34 @@ export async function handleDesktopSubmitSession(body: {
     }
   }
 
+  // If the task was deleted while the desktop session was queued offline, acknowledge & discard
+  // so the user's offline sync queue is not permanently blocked.
+  const taskRecord = await prisma.task.findUnique({
+    where: { id: body.taskId },
+    select: { id: true, projectId: true, tenantId: true },
+  })
+  if (!taskRecord) {
+    return {
+      ok: true,
+      statusCode: 200,
+      skippedDeletedTask: true,
+      message: 'Skipped queued session for a deleted task.',
+    }
+  }
+
+  const submitUserEmail = membership.user?.email?.toLowerCase().trim()
   const assignment = await prisma.taskAssignment.findFirst({
     where: {
       tenantId: body.tenantId,
       taskId: body.taskId,
-      userId: body.userId,
+      ...(submitUserEmail
+        ? {
+            OR: [
+              { userId: body.userId },
+              { user: { email: { equals: submitUserEmail, mode: 'insensitive' } } },
+            ],
+          }
+        : { userId: body.userId }),
     },
   })
   const isOwner = membership.roleGrants.some((rg) => rg.role === 'tenant_owner')
@@ -502,30 +539,26 @@ export async function handleDesktopSubmitSession(body: {
       : endDate
   const rawEndTime = safeEndDate.toISOString().slice(11, 16)
   const endTime = rawEndTime <= startTime ? '23:59' : rawEndTime
-  const normalizedStartUtc = new Date(`${workDate}T${startTime}:00Z`)
-  const normalizedEndUtc = new Date(`${workDate}T${endTime}:00Z`)
+  const startIso = `${workDate}T${startTime}:00Z`
+  const endIso = `${workDate}T${endTime}:00Z`
 
-  // Idempotent retry guard: if a previous attempt already persisted this exact session
-  // (e.g. before a transient response error), avoid failing on tstzrange overlap and finish cleanly.
-  const existingSession = await prisma.workSession.findFirst({
-    where: {
-      tenantId: body.tenantId,
-      userId: body.userId,
-      taskId: body.taskId,
-      startedAtUtc: normalizedStartUtc,
-      endedAtUtc: normalizedEndUtc,
-    },
-    include: {
-      timeSegments: {
-        include: { timesheetLines: { select: { id: true, timesheetId: true }, take: 1 } },
-        take: 1,
-      },
-    },
-  })
+  // Idempotent retry guard: if a previous attempt already persisted a segment overlapping
+  // this exact range for the same user & task, avoid failing on tstzrange overlap and finish cleanly.
+  const overlappingSegs = await prisma.$queryRaw<{ id: string }[]>`
+    SELECT id FROM public.time_segments
+    WHERE tenant_id = ${body.tenantId}::uuid
+      AND user_id = ${body.userId}::uuid
+      AND task_id = ${body.taskId}::uuid
+      AND segment_range && tstzrange(${startIso}::timestamptz, ${endIso}::timestamptz, '[)')
+    LIMIT 1
+  `
 
   let recorded: { ok: boolean; error?: string; lineId?: string; timesheetId?: string }
-  if (existingSession) {
-    const existingLine = existingSession.timeSegments[0]?.timesheetLines[0]
+  if (overlappingSegs.length > 0) {
+    const existingLine = await prisma.timesheetLine.findFirst({
+      where: { segmentId: overlappingSegs[0].id },
+      select: { id: true, timesheetId: true },
+    })
     recorded = {
       ok: true,
       lineId: existingLine?.id,
@@ -536,7 +569,7 @@ export async function handleDesktopSubmitSession(body: {
       recorded = await handleRecordSession({
         tenantId: body.tenantId,
         userId: body.userId,
-        projectId: body.projectId,
+        projectId: taskRecord.projectId,
         taskId: body.taskId,
         workDate,
         startTime,

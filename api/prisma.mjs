@@ -3897,11 +3897,15 @@ async function handleRecordSession(body) {
 	return {
 		ok: true,
 		...await prisma.$transaction(async (tx) => {
-			const policy = await tx.policyVersion.findFirst({
+			let policy = await tx.policyVersion.findFirst({
 				where: { tenantId: body.tenantId },
 				orderBy: { effectiveFrom: "desc" }
 			});
-			if (!policy) throw new Error("No active policy_version found for tenant.");
+			if (!policy) policy = await tx.policyVersion.create({ data: {
+				tenantId: body.tenantId,
+				versionCode: "v1.0",
+				summaryMarkdown: "Default privacy-first engineering time tracking policy."
+			} });
 			const session = await tx.workSession.create({ data: {
 				tenantId: body.tenantId,
 				userId: body.userId,
@@ -4317,7 +4321,10 @@ async function handleDesktopFetchTasks(params) {
 			tenantId: params.tenantId,
 			userId: params.userId
 		} },
-		include: { roleGrants: true }
+		include: {
+			roleGrants: true,
+			user: { select: { email: true } }
+		}
 	});
 	if (!membership) return {
 		ok: false,
@@ -4330,13 +4337,17 @@ async function handleDesktopFetchTasks(params) {
 		requiresActivation: membership.status === "invited",
 		error: membership.status === "invited" ? "Profile is pending activation. Change your temporary password first." : `Membership is ${membership.status}.`
 	};
+	const userEmail = membership.user?.email?.toLowerCase().trim();
 	return {
 		ok: true,
 		statusCode: 200,
 		tasks: (await prisma.task.findMany({
 			where: {
 				tenantId: params.tenantId,
-				assignments: { some: { userId: params.userId } }
+				assignments: { some: userEmail ? { OR: [{ userId: params.userId }, { user: { email: {
+					equals: userEmail,
+					mode: "insensitive"
+				} } }] } : { userId: params.userId } }
 			},
 			include: { project: { select: {
 				id: true,
@@ -4371,17 +4382,38 @@ async function handleDesktopSubmitSession(body) {
 			tenantId: body.tenantId,
 			userId: body.userId
 		} },
-		include: { roleGrants: true }
+		include: {
+			roleGrants: true,
+			user: { select: { email: true } }
+		}
 	});
 	if (!membership || membership.status !== "active") return {
 		ok: false,
 		statusCode: 403,
 		error: "Only active workspace members can submit work sessions."
 	};
+	const taskRecord = await prisma.task.findUnique({
+		where: { id: body.taskId },
+		select: {
+			id: true,
+			projectId: true,
+			tenantId: true
+		}
+	});
+	if (!taskRecord) return {
+		ok: true,
+		statusCode: 200,
+		skippedDeletedTask: true,
+		message: "Skipped queued session for a deleted task."
+	};
+	const submitUserEmail = membership.user?.email?.toLowerCase().trim();
 	const assignment = await prisma.taskAssignment.findFirst({ where: {
 		tenantId: body.tenantId,
 		taskId: body.taskId,
-		userId: body.userId
+		...submitUserEmail ? { OR: [{ userId: body.userId }, { user: { email: {
+			equals: submitUserEmail,
+			mode: "insensitive"
+		} } }] } : { userId: body.userId }
 	} });
 	const isOwner = membership.roleGrants.some((rg) => rg.role === "tenant_owner");
 	if (!assignment && !isOwner) return {
@@ -4397,30 +4429,25 @@ async function handleDesktopSubmitSession(body) {
 	const startTime = startDate.toISOString().slice(11, 16);
 	const rawEndTime = (endDate.getTime() <= startDate.getTime() + 6e4 ? new Date(startDate.getTime() + 6e4) : endDate).toISOString().slice(11, 16);
 	const endTime = rawEndTime <= startTime ? "23:59" : rawEndTime;
-	const normalizedStartUtc = /* @__PURE__ */ new Date(`${workDate}T${startTime}:00Z`);
-	const normalizedEndUtc = /* @__PURE__ */ new Date(`${workDate}T${endTime}:00Z`);
-	const existingSession = await prisma.workSession.findFirst({
-		where: {
-			tenantId: body.tenantId,
-			userId: body.userId,
-			taskId: body.taskId,
-			startedAtUtc: normalizedStartUtc,
-			endedAtUtc: normalizedEndUtc
-		},
-		include: { timeSegments: {
-			include: { timesheetLines: {
-				select: {
-					id: true,
-					timesheetId: true
-				},
-				take: 1
-			} },
-			take: 1
-		} }
-	});
+	const startIso = `${workDate}T${startTime}:00Z`;
+	const endIso = `${workDate}T${endTime}:00Z`;
+	const overlappingSegs = await prisma.$queryRaw`
+    SELECT id FROM public.time_segments
+    WHERE tenant_id = ${body.tenantId}::uuid
+      AND user_id = ${body.userId}::uuid
+      AND task_id = ${body.taskId}::uuid
+      AND segment_range && tstzrange(${startIso}::timestamptz, ${endIso}::timestamptz, '[)')
+    LIMIT 1
+  `;
 	let recorded;
-	if (existingSession) {
-		const existingLine = existingSession.timeSegments[0]?.timesheetLines[0];
+	if (overlappingSegs.length > 0) {
+		const existingLine = await prisma.timesheetLine.findFirst({
+			where: { segmentId: overlappingSegs[0].id },
+			select: {
+				id: true,
+				timesheetId: true
+			}
+		});
 		recorded = {
 			ok: true,
 			lineId: existingLine?.id,
@@ -4430,7 +4457,7 @@ async function handleDesktopSubmitSession(body) {
 		recorded = await handleRecordSession({
 			tenantId: body.tenantId,
 			userId: body.userId,
-			projectId: body.projectId,
+			projectId: taskRecord.projectId,
 			taskId: body.taskId,
 			workDate,
 			startTime,

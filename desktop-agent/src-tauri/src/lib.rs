@@ -1250,7 +1250,16 @@ async fn sync_offline_queue(
                 synced_ids.push(env.id.clone());
             }
             Ok(resp) => {
-                sync_err = Some(format!("Sync rejected ({})", resp.status()));
+                let status = resp.status();
+                let detail = resp
+                    .json::<serde_json::Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(|s| s.to_string()));
+                sync_err = Some(match detail {
+                    Some(msg) if !msg.is_empty() => format!("Sync rejected ({status}): {msg}"),
+                    _ => format!("Sync rejected ({status})"),
+                });
                 break;
             }
             Err(e) => {
