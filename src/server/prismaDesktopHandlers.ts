@@ -495,30 +495,72 @@ export async function handleDesktopSubmitSession(body: {
 
   const workDate = startDate.toISOString().slice(0, 10)
   const startTime = startDate.toISOString().slice(11, 16)
-  // Ensure endTime > startTime on same day for tstzrange '[)'
+  // Ensure endTime > startTime on same UTC day for tstzrange '[)'
   const safeEndDate =
     endDate.getTime() <= startDate.getTime() + 60000
       ? new Date(startDate.getTime() + 60000)
       : endDate
-  const endTime = safeEndDate.toISOString().slice(11, 16)
+  const rawEndTime = safeEndDate.toISOString().slice(11, 16)
+  const endTime = rawEndTime <= startTime ? '23:59' : rawEndTime
+  const normalizedStartUtc = new Date(`${workDate}T${startTime}:00Z`)
+  const normalizedEndUtc = new Date(`${workDate}T${endTime}:00Z`)
 
-  const recorded = await handleRecordSession({
-    tenantId: body.tenantId,
-    userId: body.userId,
-    projectId: body.projectId,
-    taskId: body.taskId,
-    workDate,
-    startTime,
-    endTime: endTime === startTime ? '23:59' : endTime,
-    durationMinutes,
-    breakMinutes: Math.min(breakMinutes, Math.max(0, durationMinutes - 1)),
-    workMode: body.workMode || 'coding',
-    provenance: 'desktop_timer',
-    developerNote:
-      body.developerNote?.trim() ||
-      `Submitted from TikTrack Desktop Agent (${durationMinutes}m)`,
-    hourlyRate: 75,
+  // Idempotent retry guard: if a previous attempt already persisted this exact session
+  // (e.g. before a transient response error), avoid failing on tstzrange overlap and finish cleanly.
+  const existingSession = await prisma.workSession.findFirst({
+    where: {
+      tenantId: body.tenantId,
+      userId: body.userId,
+      taskId: body.taskId,
+      startedAtUtc: normalizedStartUtc,
+      endedAtUtc: normalizedEndUtc,
+    },
+    include: {
+      timeSegments: {
+        include: { timesheetLines: { select: { id: true, timesheetId: true }, take: 1 } },
+        take: 1,
+      },
+    },
   })
+
+  let recorded: { ok: boolean; error?: string; lineId?: string; timesheetId?: string }
+  if (existingSession) {
+    const existingLine = existingSession.timeSegments[0]?.timesheetLines[0]
+    recorded = {
+      ok: true,
+      lineId: existingLine?.id,
+      timesheetId: existingLine?.timesheetId,
+    }
+  } else {
+    try {
+      recorded = await handleRecordSession({
+        tenantId: body.tenantId,
+        userId: body.userId,
+        projectId: body.projectId,
+        taskId: body.taskId,
+        workDate,
+        startTime,
+        endTime,
+        durationMinutes,
+        breakMinutes: Math.min(breakMinutes, Math.max(0, durationMinutes - 1)),
+        workMode: body.workMode || 'coding',
+        provenance: 'desktop_timer',
+        developerNote:
+          body.developerNote?.trim() ||
+          `Submitted from TikTrack Desktop Agent (${durationMinutes}m)`,
+        hourlyRate: 75,
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      return {
+        ok: false,
+        statusCode: 400,
+        error: msg.includes('exclusion') || msg.includes('overlap')
+          ? 'This time range overlaps an already recorded session.'
+          : msg,
+      }
+    }
+  }
 
   if (!recorded.ok) {
     return { ok: false, statusCode: 400, error: recorded.error || 'Failed to record session.' }
@@ -536,7 +578,7 @@ export async function handleDesktopSubmitSession(body: {
       where: { id: recorded.timesheetId },
       data: {
         status: 'submitted',
-        submittedAtUtc: new Date(),
+        submittedAt: new Date(),
       },
     })
   }
