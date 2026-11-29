@@ -277,12 +277,20 @@ export const deleteProjectViaPrisma = (input: {
   projectId: string
   tenantId?: string
   actorUserId?: string
+  force?: boolean
 }) =>
-  postJson<{ ok: boolean; archivedOnly?: boolean; message?: string; error?: string }>(
-    '/api/prisma/projects',
-    input,
-    'DELETE'
-  )
+  postJson<{
+    ok: boolean
+    archivedOnly?: boolean
+    mode?: string
+    code?: string
+    canForceDelete?: boolean
+    workSessionsCount?: number
+    timesheetsCount?: number
+    invoiceDraftsCount?: number
+    message?: string
+    error?: string
+  }>('/api/prisma/projects', input, 'DELETE')
 
 export const upsertProjectMemberViaPrisma = (input: {
   tenantId: string
@@ -399,8 +407,39 @@ export const reorderTasksViaPrisma = (input: {
   }[]
 }) => postJson<{ ok: boolean }>('/api/prisma/tasks/reorder', input, 'PATCH')
 
-export const deleteTaskViaPrisma = (input: { taskId: string }) =>
-  postJson<{ ok: boolean; error?: string }>('/api/prisma/tasks', input, 'DELETE')
+export const archiveTaskViaPrisma = (input: {
+  taskId: string
+  archived: boolean
+  tenantId?: string
+  actorUserId?: string
+}) =>
+  postJson<{
+    ok: boolean
+    isArchived?: boolean
+    updatedAt?: string
+    message?: string
+    error?: string
+  }>('/api/prisma/tasks/archive', input, 'PATCH')
+
+export const deleteTaskViaPrisma = (input: {
+  taskId: string
+  force?: boolean
+  tenantId?: string
+  actorUserId?: string
+}) =>
+  postJson<{
+    ok: boolean
+    mode?: string
+    code?: string
+    canForceDelete?: boolean
+    workSessionsCount?: number
+    timeSegmentsCount?: number
+    timesheetLinesCount?: number
+    lockedOrProtectedLinesCount?: number
+    deletedSessions?: number
+    message?: string
+    error?: string
+  }>('/api/prisma/tasks', input, 'DELETE')
 
 export const addTaskNoteViaPrisma = (input: {
   tenantId: string

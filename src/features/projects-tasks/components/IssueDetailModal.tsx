@@ -38,6 +38,7 @@ export function IssueDetailModal({
   onSelectTask,
   onUpdateTask,
   onDeleteTask,
+  onArchiveTask,
   onAssignMembers,
   onAddAttachment,
   onAddNote,
@@ -59,6 +60,7 @@ export function IssueDetailModal({
   onSelectTask: (taskId: string) => void
   onUpdateTask: (taskId: string, patch: Partial<Omit<TaskRecord, 'id' | 'tenantId'>>) => void
   onDeleteTask: (taskId: string) => Promise<boolean> | boolean | void
+  onArchiveTask?: (taskId: string, archived: boolean) => Promise<boolean> | boolean | void
   onAssignMembers: (taskId: string, memberIds: string[]) => void
   onAddAttachment: (taskId: string, urlOrFile: string) => void
   onAddNote: (taskId: string, content: string) => void
@@ -86,6 +88,7 @@ export function IssueDetailModal({
   const [activityTab, setActivityTab] = useState<'comments' | 'worklogs' | 'history'>('comments')
   const [copiedKey, setCopiedKey] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  const [archiving, setArchiving] = useState(false)
 
   useEffect(() => {
     function handleEsc(e: KeyboardEvent) {
@@ -255,6 +258,34 @@ export function IssueDetailModal({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {permissions.canDeleteTask && onArchiveTask && (
+              <button
+                type="button"
+                title={task.isArchived ? 'Restore archived issue' : 'Archive issue'}
+                disabled={archiving}
+                onClick={async () => {
+                  if (archiving) return
+                  setArchiving(true)
+                  try {
+                    const ok = await onArchiveTask(task.id, !task.isArchived)
+                    if (ok !== false && !task.isArchived) onClose()
+                  } finally {
+                    setArchiving(false)
+                  }
+                }}
+                className={`p-1.5 rounded-lg transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                  task.isArchived
+                    ? 'bg-amber-100 text-amber-700 hover:bg-amber-200 dark:bg-amber-950/60 dark:text-amber-300'
+                    : 'text-zinc-400 hover:bg-amber-50 hover:text-amber-600 dark:hover:bg-amber-950/60 dark:hover:text-amber-300'
+                }`}
+              >
+                <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+                  <rect width="20" height="5" x="2" y="3" rx="1" />
+                  <path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" />
+                  <path d="M10 12h4" />
+                </svg>
+              </button>
+            )}
             {permissions.canDeleteTask && (
               <button
                 type="button"
@@ -289,6 +320,32 @@ export function IssueDetailModal({
             </button>
           </div>
         </div>
+
+        {task.isArchived && (
+          <div className="px-5 py-2 bg-amber-50 dark:bg-amber-950/40 border-b border-amber-200 dark:border-amber-900/60 flex items-center justify-between gap-3 text-xs">
+            <span className="text-amber-800 dark:text-amber-200 font-medium">
+              This issue is archived and hidden from active boards. Logged time & billing history remain preserved.
+            </span>
+            {permissions.canDeleteTask && onArchiveTask && (
+              <button
+                type="button"
+                disabled={archiving}
+                onClick={async () => {
+                  if (archiving) return
+                  setArchiving(true)
+                  try {
+                    await onArchiveTask(task.id, false)
+                  } finally {
+                    setArchiving(false)
+                  }
+                }}
+                className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                {archiving ? 'Restoring...' : 'Restore Issue'}
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Wide 2-Pane Body */}
         <div className="grid grid-cols-1 lg:grid-cols-12 flex-1 min-h-0 overflow-hidden">

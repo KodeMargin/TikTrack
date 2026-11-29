@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { ProjectRecord, WorkspaceMember } from '@/context/Phase1Store'
+import type { ProjectDeleteResult, ProjectRecord, WorkspaceMember } from '@/context/Phase1Store'
 import { BOARD_COLUMNS, type ProjectPermissions, type TaskStatus } from '../types'
 import { MemberAvatar } from '../components/StatusPriorityBadges'
 import { Select } from '@/components/Select'
@@ -26,8 +26,9 @@ export function ProjectSettingsView({
     >
   ) => { ok: boolean; message: string }
   onDeleteProject: (
-    projectId: string
-  ) => Promise<{ ok: boolean; message: string; archivedOnly?: boolean }>
+    projectId: string,
+    options?: { force?: boolean }
+  ) => Promise<ProjectDeleteResult>
   onUpsertMember: (projectId: string, userId: string, projectRole: string) => void
   onRemoveMember: (projectId: string, userId: string) => void
   onNotify: (banner: { ok: boolean; text: string }) => void
@@ -43,6 +44,9 @@ export function ProjectSettingsView({
   const [addMemberUserId, setAddMemberUserId] = useState('')
   const [addMemberRole, setAddMemberRole] = useState<string>('developer')
   const [deleting, setDeleting] = useState(false)
+  const [showForceDelete, setShowForceDelete] = useState(false)
+  const [forceConfirmCode, setForceConfirmCode] = useState('')
+  const [forceDeleteHint, setForceDeleteHint] = useState<string | null>(null)
 
   const projectMembers = project.members ?? []
   const assignedUserIds = new Set(projectMembers.map((pm) => pm.userId))
@@ -90,7 +94,7 @@ export function ProjectSettingsView({
   async function handleDelete() {
     if (
       !window.confirm(
-        `Are you sure you want to delete/archive "${project.name}" (${project.code})? Projects with billing history are safely archived.`
+        `Are you sure you want to delete/archive "${project.name}" (${project.code})? Projects with logged sessions or billing history are safely archived.`
       )
     ) {
       return
@@ -99,6 +103,33 @@ export function ProjectSettingsView({
     const res = await onDeleteProject(project.id)
     setDeleting(false)
     onNotify({ ok: res.ok, text: res.message })
+    if (res.archivedOnly) {
+      setStatus('archived')
+      if (res.canForceDelete) {
+        setShowForceDelete(true)
+        setForceDeleteHint(
+          `Archived because of ${res.workSessionsCount ?? 0} unbilled work session(s). If this was a mistaken/test project, you can force-delete it below.`
+        )
+      }
+    }
+  }
+
+  async function handleForceDelete() {
+    if (forceConfirmCode.trim().toUpperCase() !== project.code.toUpperCase()) return
+    setDeleting(true)
+    const res = await onDeleteProject(project.id, { force: true })
+    setDeleting(false)
+    onNotify({ ok: res.ok, text: res.message })
+    if (res.ok) {
+      setForceConfirmCode('')
+      setShowForceDelete(false)
+    }
+  }
+
+  function handleRestoreProject() {
+    const res = onUpdateProject(project.id, { status: 'active' })
+    if (res.ok) setStatus('active')
+    onNotify({ ok: res.ok, text: res.ok ? `Project ${project.code} restored to active.` : res.message })
   }
 
   return (
@@ -374,20 +405,77 @@ export function ProjectSettingsView({
         {/* Danger Zone */}
         {permissions.canDeleteProject && (
           <div className="rounded-2xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/50 dark:bg-rose-950/20 p-5 space-y-3 text-xs">
-            <h3 className="text-sm font-bold text-rose-700 dark:text-rose-300">
-              Archive or Delete Project
-            </h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-rose-700 dark:text-rose-300">
+                Archive or Delete Project
+              </h3>
+              {project.status === 'archived' && (
+                <button
+                  type="button"
+                  onClick={handleRestoreProject}
+                  className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[11px] cursor-pointer"
+                >
+                  Restore Project
+                </button>
+              )}
+            </div>
             <p className="text-zinc-600 dark:text-zinc-400 leading-relaxed">
-              Projects with logged timesheets or invoices are automatically archived to preserve financial audit records. Empty projects are permanently deleted.
+              Projects with logged work sessions, timesheets, or invoices are automatically archived to preserve audit records. Empty projects are permanently deleted.
             </p>
-            <button
-              type="button"
-              disabled={deleting}
-              onClick={() => void handleDelete()}
-              className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-semibold cursor-pointer"
-            >
-              {deleting ? 'Processing...' : `Delete / Archive ${project.code}`}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => void handleDelete()}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-semibold cursor-pointer"
+              >
+                {deleting ? 'Processing...' : `Delete / Archive ${project.code}`}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowForceDelete((prev) => !prev)}
+                className="px-3 py-2 rounded-xl border border-rose-300 dark:border-rose-800/70 text-rose-700 dark:text-rose-300 hover:bg-rose-100/60 dark:hover:bg-rose-950/40 font-semibold cursor-pointer"
+              >
+                {showForceDelete ? 'Hide Force Delete' : 'Force Delete (Unbilled Only)'}
+              </button>
+            </div>
+
+            {showForceDelete && (
+              <div className="pt-3 mt-2 border-t border-rose-200 dark:border-rose-900/60 space-y-2.5">
+                {forceDeleteHint && (
+                  <p className="text-amber-700 dark:text-amber-300 font-medium leading-relaxed">
+                    {forceDeleteHint}
+                  </p>
+                )}
+                <p className="text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                  For cleaning up mistaken/test projects with unbilled sessions. Permanently deletes the project, tasks, and draft work sessions. Blocked automatically if approved/locked timesheets or invoices exist. Type{' '}
+                  <code className="px-1 py-0.5 rounded bg-rose-100 dark:bg-rose-900/50 text-rose-800 dark:text-rose-200 font-mono font-bold">
+                    {project.code}
+                  </code>{' '}
+                  to confirm:
+                </p>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={forceConfirmCode}
+                    onChange={(e) => setForceConfirmCode(e.target.value)}
+                    placeholder={`Type ${project.code}`}
+                    className="flex-1 !py-1.5 !px-2.5 text-xs font-mono"
+                  />
+                  <button
+                    type="button"
+                    disabled={
+                      deleting ||
+                      forceConfirmCode.trim().toUpperCase() !== project.code.toUpperCase()
+                    }
+                    onClick={() => void handleForceDelete()}
+                    className="px-3.5 py-2 rounded-xl bg-rose-700 hover:bg-rose-600 disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold cursor-pointer shrink-0"
+                  >
+                    {deleting ? 'Deleting...' : 'Force Delete'}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

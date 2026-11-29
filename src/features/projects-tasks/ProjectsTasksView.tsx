@@ -55,6 +55,7 @@ export function ProjectsTasksView({
     updateTask,
     reorderTasks,
     deleteTask,
+    archiveTask,
     assignTaskMembers,
     addTaskAttachment,
     addTaskNote,
@@ -73,6 +74,17 @@ export function ProjectsTasksView({
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
   const [showNewProjectModal, setShowNewProjectModal] = useState(false)
   const [showNewIssueModal, setShowNewIssueModal] = useState(false)
+  const [showArchived, setShowArchived] = useState(false)
+  const [pendingDeletePrompt, setPendingDeletePrompt] = useState<{
+    task: TaskRecord
+    canForceDelete: boolean
+    workSessionsCount: number
+    timeSegmentsCount: number
+    timesheetLinesCount: number
+    lockedOrProtectedLinesCount: number
+  } | null>(null)
+  const [forceConfirmCode, setForceConfirmCode] = useState('')
+  const [deleteActionBusy, setDeleteActionBusy] = useState(false)
 
   const permissions: ProjectPermissions = useMemo(
     () => ({
@@ -105,6 +117,7 @@ export function ProjectsTasksView({
   const taskCountByProject = useMemo(() => {
     const map = new Map<string, number>()
     for (const t of tasks) {
+      if (t.isArchived) continue
       map.set(t.projectId, (map.get(t.projectId) ?? 0) + 1)
     }
     return map
@@ -131,9 +144,19 @@ export function ProjectsTasksView({
     return map
   }, [scopedTimesheetLines])
 
-  const projectTasks = useMemo(
+  const allProjectTasks = useMemo(
     () => (currentProject ? tasks.filter((t) => t.projectId === currentProject.id) : []),
     [tasks, currentProject]
+  )
+
+  const archivedTasksCount = useMemo(
+    () => allProjectTasks.filter((t) => t.isArchived).length,
+    [allProjectTasks]
+  )
+
+  const projectTasks = useMemo(
+    () => (showArchived ? allProjectTasks : allProjectTasks.filter((t) => !t.isArchived)),
+    [allProjectTasks, showArchived]
   )
 
   const projectSprints = useMemo(
@@ -171,6 +194,7 @@ export function ProjectsTasksView({
 
   function handleSelectProject(projectId: string) {
     setSelectedProjectId(projectId)
+    setShowArchived(false)
     setFilters((prev) => ({ ...prev, sprintFilter: 'all' }))
   }
 
@@ -271,8 +295,63 @@ export function ProjectsTasksView({
 
   async function handleDeleteTaskWithFeedback(taskId: string): Promise<boolean> {
     const res = await deleteTask(taskId)
+    if (!res.ok && res.code === 'HAS_LOGGED_TIME') {
+      const target = tasks.find((t) => t.id === taskId)
+      if (target) {
+        setForceConfirmCode('')
+        setPendingDeletePrompt({
+          task: target,
+          canForceDelete: Boolean(res.canForceDelete),
+          workSessionsCount: res.workSessionsCount ?? 0,
+          timeSegmentsCount: res.timeSegmentsCount ?? 0,
+          timesheetLinesCount: res.timesheetLinesCount ?? 0,
+          lockedOrProtectedLinesCount: res.lockedOrProtectedLinesCount ?? 0,
+        })
+        return false
+      }
+    }
     notifyFeedback(res)
     return res.ok
+  }
+
+  async function handleArchiveTaskWithFeedback(taskId: string, archived: boolean): Promise<boolean> {
+    const res = await archiveTask(taskId, archived)
+    notifyFeedback(res)
+    return res.ok
+  }
+
+  async function handleConfirmArchiveFromPrompt() {
+    if (!pendingDeletePrompt || deleteActionBusy) return
+    setDeleteActionBusy(true)
+    try {
+      const ok = await handleArchiveTaskWithFeedback(pendingDeletePrompt.task.id, true)
+      if (ok) {
+        if (selectedTaskId === pendingDeletePrompt.task.id) {
+          setSelectedTaskId(null)
+        }
+        setPendingDeletePrompt(null)
+      }
+    } finally {
+      setDeleteActionBusy(false)
+    }
+  }
+
+  async function handleConfirmForceDeleteFromPrompt() {
+    if (!pendingDeletePrompt || deleteActionBusy) return
+    if (forceConfirmCode.trim().toUpperCase() !== pendingDeletePrompt.task.code.toUpperCase()) return
+    setDeleteActionBusy(true)
+    try {
+      const res = await deleteTask(pendingDeletePrompt.task.id, { force: true })
+      notifyFeedback(res)
+      if (res.ok) {
+        if (selectedTaskId === pendingDeletePrompt.task.id) {
+          setSelectedTaskId(null)
+        }
+        setPendingDeletePrompt(null)
+      }
+    } finally {
+      setDeleteActionBusy(false)
+    }
   }
 
   const showFilterBar =
@@ -336,6 +415,9 @@ export function ProjectsTasksView({
               onChangeSwimlaneMode={setSwimlaneMode}
               totalCount={projectTasks.length}
               filteredCount={filteredTasks.length}
+              archivedCount={archivedTasksCount}
+              showArchived={showArchived}
+              onToggleShowArchived={() => setShowArchived((prev) => !prev)}
             />
           )}
 
@@ -489,6 +571,7 @@ export function ProjectsTasksView({
           onSelectTask={setSelectedTaskId}
           onUpdateTask={updateTask}
           onDeleteTask={handleDeleteTaskWithFeedback}
+          onArchiveTask={handleArchiveTaskWithFeedback}
           onAssignMembers={assignTaskMembers}
           onAddAttachment={addTaskAttachment}
           onAddNote={(taskId, content) => addTaskNote(taskId, content)}
@@ -497,6 +580,113 @@ export function ProjectsTasksView({
           onApproveTask={handleApproveTask}
           onLaunchTimer={onLaunchTimerForTask}
         />
+      )}
+
+      {/* Smart Delete / Archive Modal for Tasks with Logged Time */}
+      {pendingDeletePrompt && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 backdrop-blur-xs p-4"
+          onClick={() => !deleteActionBusy && setPendingDeletePrompt(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#14141c] shadow-2xl p-5 space-y-4 text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 font-semibold text-[11px]">
+                  Logged Time Detected
+                </span>
+                <button
+                  type="button"
+                  disabled={deleteActionBusy}
+                  onClick={() => setPendingDeletePrompt(null)}
+                  className="p-1 rounded-lg text-zinc-400 hover:text-zinc-700 dark:hover:text-white cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
+              <h3 className="text-sm font-bold text-zinc-900 dark:text-white pt-1">
+                Archive or Force-Delete {pendingDeletePrompt.task.code}?
+              </h3>
+              <p className="text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                <strong className="text-zinc-900 dark:text-zinc-100">
+                  {pendingDeletePrompt.task.title}
+                </strong>{' '}
+                has{' '}
+                <strong className="text-zinc-900 dark:text-zinc-100">
+                  {pendingDeletePrompt.workSessionsCount} logged work session(s)
+                </strong>
+                {pendingDeletePrompt.timesheetLinesCount > 0
+                  ? ` and ${pendingDeletePrompt.timesheetLinesCount} timesheet line(s)`
+                  : ''}
+                . Normal deletion is blocked to protect work & billing records.
+              </p>
+            </div>
+
+            {/* Recommended: Archive */}
+            <div className="rounded-xl border border-emerald-200 dark:border-emerald-900/50 bg-emerald-50/60 dark:bg-emerald-950/20 p-3.5 space-y-2">
+              <div className="font-semibold text-emerald-800 dark:text-emerald-300">
+                Recommended: Archive Issue
+              </div>
+              <p className="text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                Hides the card from the board, backlog, and desktop timer while keeping timesheets, reports, and audit history intact. You can restore it anytime.
+              </p>
+              <button
+                type="button"
+                disabled={deleteActionBusy}
+                onClick={() => void handleConfirmArchiveFromPrompt()}
+                className="w-full py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold cursor-pointer"
+              >
+                {deleteActionBusy ? 'Processing...' : `Archive ${pendingDeletePrompt.task.code}`}
+              </button>
+            </div>
+
+            {/* Danger: Force Delete (only if no approved/locked/invoiced records) */}
+            {pendingDeletePrompt.canForceDelete ? (
+              <div className="rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/50 dark:bg-rose-950/20 p-3.5 space-y-2.5">
+                <div className="font-semibold text-rose-700 dark:text-rose-300">
+                  Permanent Force Delete (Unbilled / Test Cleanup)
+                </div>
+                <p className="text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                  All logged sessions on this task are unbilled drafts. Type{' '}
+                  <code className="px-1 py-0.5 rounded bg-rose-100 dark:bg-rose-900/50 text-rose-800 dark:text-rose-200 font-mono font-bold">
+                    {pendingDeletePrompt.task.code}
+                  </code>{' '}
+                  below to permanently delete the task and its {pendingDeletePrompt.workSessionsCount} work session(s).
+                </p>
+                <input
+                  type="text"
+                  value={forceConfirmCode}
+                  onChange={(e) => setForceConfirmCode(e.target.value)}
+                  placeholder={`Type ${pendingDeletePrompt.task.code} to confirm`}
+                  className="w-full !py-1.5 !px-2.5 text-xs font-mono"
+                />
+                <button
+                  type="button"
+                  disabled={
+                    deleteActionBusy ||
+                    forceConfirmCode.trim().toUpperCase() !==
+                      pendingDeletePrompt.task.code.toUpperCase()
+                  }
+                  onClick={() => void handleConfirmForceDeleteFromPrompt()}
+                  className="w-full py-2 px-3 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold cursor-pointer"
+                >
+                  {deleteActionBusy
+                    ? 'Deleting...'
+                    : `Force Delete ${pendingDeletePrompt.task.code} & Sessions`}
+                </button>
+              </div>
+            ) : (
+              <div className="rounded-xl border border-zinc-200 dark:border-white/10 bg-zinc-50 dark:bg-white/[0.03] p-3 text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                <strong className="text-zinc-800 dark:text-zinc-200">
+                  Force-delete unavailable:
+                </strong>{' '}
+                This task has approved, locked, disputed, or invoiced timesheet entries. Only archiving is permitted to maintain financial audit compliance.
+              </div>
+            )}
+          </div>
+        </div>
       )}
     </div>
   )

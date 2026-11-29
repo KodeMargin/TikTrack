@@ -3625,7 +3625,8 @@ async function handleBootstrap(actor) {
 			issueType: t.issueType || "task",
 			status: t.status,
 			priority: t.priority,
-			labels: t.labels ?? [],
+			labels: (t.labels ?? []).filter((l) => l !== "__archived__"),
+			isArchived: (t.labels ?? []).includes("__archived__"),
 			storyPoints: t.storyPoints ?? null,
 			boardOrder: t.boardOrder ?? 0,
 			estimateMinutes: t.estimateMinutes,
@@ -4323,7 +4324,7 @@ async function handleDesktopFetchTasks(params) {
 				status: true
 			} } },
 			orderBy: [{ status: "asc" }, { updatedAt: "desc" }]
-		})).filter((t) => t.project.status !== "archived").map((t) => ({
+		})).filter((t) => t.project.status !== "archived" && !(t.labels ?? []).includes("__archived__")).map((t) => ({
 			id: t.id,
 			projectId: t.projectId,
 			projectCode: t.project.code,
@@ -6873,7 +6874,52 @@ async function handlePrismaApiRequest(req, res) {
 				ok: false,
 				error: "Project not found"
 			});
-			if (existing._count.timesheets > 0 || existing._count.invoiceDrafts > 0) {
+			const [workSessionsCount, timeSegmentsCount] = await Promise.all([prisma.workSession.count({ where: { projectId: body.projectId } }), prisma.timeSegment.count({ where: { projectId: body.projectId } })]);
+			if (existing._count.timesheets > 0 || existing._count.invoiceDrafts > 0 || workSessionsCount > 0 || timeSegmentsCount > 0) {
+				const [lockedTimesheetsCount, protectedLinesCount] = await Promise.all([prisma.timesheet.count({ where: {
+					projectId: body.projectId,
+					status: { in: [
+						"partially_approved",
+						"approved",
+						"locked"
+					] }
+				} }), prisma.timesheetLine.count({ where: {
+					timesheet: { projectId: body.projectId },
+					OR: [
+						{ isLocked: true },
+						{ lineStatus: { in: ["approved", "adjusted_approved"] } },
+						{ invoiceLines: { some: {} } },
+						{ reviewDecisions: { some: {} } },
+						{ disputes: { some: {} } }
+					]
+				} })]);
+				const canForceDelete = existing._count.invoiceDrafts === 0 && lockedTimesheetsCount === 0 && protectedLinesCount === 0;
+				if (body.force) {
+					if (!canForceDelete) return sendJson(res, 400, {
+						ok: false,
+						code: "BILLING_LOCKED",
+						error: "Cannot force-delete: project has approved, locked, disputed, or invoiced timesheet records. Archive it instead."
+					});
+					await prisma.$transaction(async (tx) => {
+						await tx.timesheetLine.deleteMany({ where: { timesheet: { projectId: body.projectId } } });
+						await tx.timesheet.deleteMany({ where: { projectId: body.projectId } });
+						await tx.timeSegment.deleteMany({ where: { projectId: body.projectId } });
+						await tx.workSession.deleteMany({ where: { projectId: body.projectId } });
+						await tx.project.delete({ where: { id: body.projectId } });
+					});
+					if (isValidUuid(body.tenantId)) await prisma.auditEntry.create({ data: {
+						tenantId: body.tenantId,
+						actorUserId: isValidUuid(body.actorUserId) ? body.actorUserId : null,
+						actionType: "PROJECT_FORCE_DELETED",
+						targetEntity: `projects:${existing.code}`,
+						reason: `Force-deleted project ${existing.name} and ${workSessionsCount} unbilled work session(s)`
+					} });
+					return sendJson(res, 200, {
+						ok: true,
+						mode: "force_deleted",
+						message: `Project ${existing.code} and ${workSessionsCount} unbilled session(s) permanently deleted.`
+					});
+				}
 				await prisma.project.update({
 					where: { id: body.projectId },
 					data: { status: "archived" }
@@ -6881,7 +6927,12 @@ async function handlePrismaApiRequest(req, res) {
 				return sendJson(res, 200, {
 					ok: true,
 					archivedOnly: true,
-					message: "Project has billing/timesheet history and was archived instead of permanently deleted."
+					mode: "archived",
+					canForceDelete,
+					workSessionsCount,
+					timesheetsCount: existing._count.timesheets,
+					invoiceDraftsCount: existing._count.invoiceDrafts,
+					message: "Project has logged sessions or billing history and was archived instead of permanently deleted."
 				});
 			}
 			await prisma.project.delete({ where: { id: body.projectId } });
@@ -6894,6 +6945,7 @@ async function handlePrismaApiRequest(req, res) {
 			} });
 			return sendJson(res, 200, {
 				ok: true,
+				mode: "deleted",
 				message: `Project ${existing.code} deleted.`
 			});
 		}
@@ -7035,6 +7087,15 @@ async function handlePrismaApiRequest(req, res) {
 		if (req.method === "PATCH" && url.startsWith("/api/prisma/tasks/update")) {
 			const body = await readJsonBody(req);
 			if (!isValidUuid(body.taskId)) return sendJson(res, 200, { ok: false });
+			let nextLabels = body.labels;
+			if (body.labels !== void 0) {
+				const current = await prisma.task.findUnique({
+					where: { id: body.taskId },
+					select: { labels: true }
+				});
+				const cleanLabels = body.labels.filter((l) => l !== "__archived__");
+				nextLabels = (current?.labels ?? []).includes("__archived__") ? [...cleanLabels, "__archived__"] : cleanLabels;
+			}
 			return sendJson(res, 200, {
 				ok: true,
 				updatedAt: (await prisma.task.update({
@@ -7046,7 +7107,7 @@ async function handlePrismaApiRequest(req, res) {
 						...body.issueType !== void 0 ? { issueType: body.issueType } : {},
 						...body.status !== void 0 ? { status: body.status } : {},
 						...body.priority !== void 0 ? { priority: body.priority } : {},
-						...body.labels !== void 0 ? { labels: body.labels } : {},
+						...nextLabels !== void 0 ? { labels: nextLabels } : {},
 						...body.storyPoints !== void 0 ? { storyPoints: body.storyPoints } : {},
 						...body.boardOrder !== void 0 ? { boardOrder: body.boardOrder } : {},
 						...body.estimateMinutes !== void 0 ? { estimateMinutes: body.estimateMinutes } : {},
@@ -7059,9 +7120,132 @@ async function handlePrismaApiRequest(req, res) {
 				})).updatedAt.toISOString()
 			});
 		}
+		if (req.method === "PATCH" && url.startsWith("/api/prisma/tasks/archive")) {
+			const body = await readJsonBody(req);
+			if (!isValidUuid(body.taskId)) return sendJson(res, 200, {
+				ok: false,
+				error: "Invalid task ID"
+			});
+			const existing = await prisma.task.findUnique({
+				where: { id: body.taskId },
+				select: {
+					id: true,
+					code: true,
+					title: true,
+					tenantId: true,
+					labels: true
+				}
+			});
+			if (!existing) return sendJson(res, 404, {
+				ok: false,
+				error: "Task not found"
+			});
+			const cleanLabels = (existing.labels ?? []).filter((l) => l !== "__archived__");
+			const nextLabels = body.archived ? [...cleanLabels, "__archived__"] : cleanLabels;
+			const updated = await prisma.task.update({
+				where: { id: body.taskId },
+				data: { labels: nextLabels }
+			});
+			if (isValidUuid(body.tenantId ?? existing.tenantId)) await prisma.auditEntry.create({ data: {
+				tenantId: body.tenantId ?? existing.tenantId,
+				actorUserId: isValidUuid(body.actorUserId) ? body.actorUserId : null,
+				actionType: body.archived ? "TASK_ARCHIVED" : "TASK_RESTORED",
+				targetEntity: `tasks:${existing.code}`,
+				reason: body.archived ? `Archived task ${existing.title} (preserving logged time history)` : `Restored archived task ${existing.title}`
+			} });
+			return sendJson(res, 200, {
+				ok: true,
+				isArchived: body.archived,
+				updatedAt: updated.updatedAt.toISOString(),
+				message: body.archived ? `Task ${existing.code} archived. Logged time & billing records remain intact.` : `Task ${existing.code} restored to board.`
+			});
+		}
 		if (req.method === "DELETE" && url.startsWith("/api/prisma/tasks") && !url.includes("/notes")) {
 			const body = await readJsonBody(req);
-			if (!isValidUuid(body.taskId)) return sendJson(res, 200, { ok: false });
+			if (!isValidUuid(body.taskId)) return sendJson(res, 200, {
+				ok: false,
+				error: "Invalid task ID"
+			});
+			const existing = await prisma.task.findUnique({
+				where: { id: body.taskId },
+				select: {
+					id: true,
+					code: true,
+					title: true,
+					tenantId: true
+				}
+			});
+			if (!existing) return sendJson(res, 404, {
+				ok: false,
+				error: "Task not found"
+			});
+			const [workSessionsCount, timeSegmentsCount, timesheetLinesCount, lockedOrProtectedLinesCount] = await Promise.all([
+				prisma.workSession.count({ where: { taskId: body.taskId } }),
+				prisma.timeSegment.count({ where: { taskId: body.taskId } }),
+				prisma.timesheetLine.count({ where: { taskId: body.taskId } }),
+				prisma.timesheetLine.count({ where: {
+					taskId: body.taskId,
+					OR: [
+						{ isLocked: true },
+						{ lineStatus: { in: ["approved", "adjusted_approved"] } },
+						{ invoiceLines: { some: {} } },
+						{ reviewDecisions: { some: {} } },
+						{ disputes: { some: {} } }
+					]
+				} })
+			]);
+			const hasLoggedTime = workSessionsCount > 0 || timeSegmentsCount > 0 || timesheetLinesCount > 0;
+			if (hasLoggedTime && !body.force) {
+				const canForceDelete = lockedOrProtectedLinesCount === 0;
+				return sendJson(res, 409, {
+					ok: false,
+					code: "HAS_LOGGED_TIME",
+					canForceDelete,
+					workSessionsCount,
+					timeSegmentsCount,
+					timesheetLinesCount,
+					lockedOrProtectedLinesCount,
+					error: canForceDelete ? `Task ${existing.code} has ${workSessionsCount} logged work session(s). Archive it to preserve history, or force-delete if these are unbilled/test sessions.` : `Task ${existing.code} has approved, locked, or invoiced time records and cannot be permanently deleted. Archive it instead.`
+				});
+			}
+			if (hasLoggedTime && body.force) {
+				if (lockedOrProtectedLinesCount > 0) return sendJson(res, 400, {
+					ok: false,
+					code: "BILLING_LOCKED",
+					error: "Cannot force-delete: this task has approved, locked, disputed, or invoiced timesheet records. Archive it instead."
+				});
+				try {
+					await prisma.$transaction(async (tx) => {
+						await tx.timesheetLine.deleteMany({ where: { taskId: body.taskId } });
+						await tx.timeSegment.deleteMany({ where: { taskId: body.taskId } });
+						await tx.workSession.deleteMany({ where: { taskId: body.taskId } });
+						await tx.task.updateMany({
+							where: { parentTaskId: body.taskId },
+							data: { parentTaskId: null }
+						});
+						await tx.task.delete({ where: { id: body.taskId } });
+					});
+					if (isValidUuid(body.tenantId ?? existing.tenantId)) await prisma.auditEntry.create({ data: {
+						tenantId: body.tenantId ?? existing.tenantId,
+						actorUserId: isValidUuid(body.actorUserId) ? body.actorUserId : null,
+						actionType: "TASK_FORCE_DELETED",
+						targetEntity: `tasks:${existing.code}`,
+						reason: `Force-deleted task ${existing.title} and ${workSessionsCount} unbilled work session(s)`
+					} });
+					return sendJson(res, 200, {
+						ok: true,
+						mode: "force_deleted",
+						deletedSessions: workSessionsCount,
+						message: `Task ${existing.code} and ${workSessionsCount} unbilled session(s) permanently deleted.`
+					});
+				} catch (err) {
+					return sendJson(res, 400, {
+						ok: false,
+						error: "Force-delete failed due to protected billing references. Archive the task instead.",
+						detail: err instanceof Error ? err.message : String(err)
+					});
+				}
+			}
 			try {
 				await prisma.$transaction(async (tx) => {
 					await tx.task.updateMany({
@@ -7070,11 +7254,15 @@ async function handlePrismaApiRequest(req, res) {
 					});
 					await tx.task.delete({ where: { id: body.taskId } });
 				});
-				return sendJson(res, 200, { ok: true });
+				return sendJson(res, 200, {
+					ok: true,
+					mode: "deleted",
+					message: `Task ${existing.code} deleted permanently.`
+				});
 			} catch (err) {
 				return sendJson(res, 400, {
 					ok: false,
-					error: "Task has logged work sessions or time segments and cannot be permanently deleted. Consider moving it to Done or archiving.",
+					error: "Task has logged work sessions or time segments and cannot be permanently deleted. Consider archiving it instead.",
 					detail: err instanceof Error ? err.message : String(err)
 				});
 			}

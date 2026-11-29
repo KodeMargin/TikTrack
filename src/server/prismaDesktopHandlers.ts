@@ -411,7 +411,7 @@ export async function handleDesktopFetchTasks(params: {
     ok: true,
     statusCode: 200,
     tasks: dbTasks
-      .filter((t) => t.project.status !== 'archived')
+      .filter((t) => t.project.status !== 'archived' && !(t.labels ?? []).includes('__archived__'))
       .map((t) => ({
         id: t.id,
         projectId: t.projectId,

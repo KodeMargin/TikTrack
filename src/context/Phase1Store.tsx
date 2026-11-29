@@ -38,6 +38,7 @@ import {
   deleteCustomRoleViaPrisma,
   deleteProjectViaPrisma,
   deleteSprintViaPrisma,
+  archiveTaskViaPrisma,
   deleteTaskNoteViaPrisma,
   deleteTaskViaPrisma,
   fetchPrismaBootstrap,
@@ -188,6 +189,7 @@ export interface TaskRecord {
   status: 'backlog' | 'active' | 'review' | 'done'
   priority: 'low' | 'medium' | 'high' | 'urgent'
   labels?: string[]
+  isArchived?: boolean
   storyPoints?: number | null
   boardOrder?: number
   estimateMinutes: number
@@ -383,6 +385,28 @@ const DEV_PAYOUTS_STORAGE_KEY = 'devproof_dev_payouts_v1'
 const WORKSPACE_PAYMENT_POLICY_STORAGE_KEY = 'devproof_workspace_payment_policy_v1'
 const TASK_PAYMENT_CONFIGS_STORAGE_KEY = 'devproof_task_payment_configs_v1'
 
+export interface ProjectDeleteResult {
+  ok: boolean
+  message: string
+  archivedOnly?: boolean
+  code?: string
+  canForceDelete?: boolean
+  workSessionsCount?: number
+  timesheetsCount?: number
+  invoiceDraftsCount?: number
+}
+
+export interface TaskDeleteResult {
+  ok: boolean
+  message: string
+  code?: string
+  canForceDelete?: boolean
+  workSessionsCount?: number
+  timeSegmentsCount?: number
+  timesheetLinesCount?: number
+  lockedOrProtectedLinesCount?: number
+}
+
 interface Phase1StoreContextValue {
   tenants: TenantWorkspace[]
   accessibleTenants: TenantWorkspace[]
@@ -473,7 +497,7 @@ interface Phase1StoreContextValue {
     projectId: string,
     patch: Partial<Pick<ProjectRecord, 'code' | 'name' | 'clientName' | 'description' | 'status' | 'boardConfig'>>
   ) => { ok: boolean; message: string }
-  deleteProject: (projectId: string) => Promise<{ ok: boolean; message: string; archivedOnly?: boolean }>
+  deleteProject: (projectId: string, options?: { force?: boolean }) => Promise<ProjectDeleteResult>
   upsertProjectMember: (projectId: string, userId: string, projectRole: string) => void
   removeProjectMember: (projectId: string, userId: string) => void
   sprints: SprintRecord[]
@@ -502,7 +526,8 @@ interface Phase1StoreContextValue {
       sprintId?: string | null
     }[]
   ) => void
-  deleteTask: (taskId: string) => Promise<{ ok: boolean; message: string }>
+  deleteTask: (taskId: string, options?: { force?: boolean }) => Promise<TaskDeleteResult>
+  archiveTask: (taskId: string, archived: boolean) => Promise<{ ok: boolean; message: string }>
   updateTaskStatus: (taskId: string, status: TaskRecord['status']) => void
   assignTaskMembers: (taskId: string, memberIds: string[]) => void
   addTaskAttachment: (taskId: string, fileName: string) => void
@@ -2284,8 +2309,9 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
   }
 
   async function deleteProject(
-    projectId: string
-  ): Promise<{ ok: boolean; message: string; archivedOnly?: boolean }> {
+    projectId: string,
+    options?: { force?: boolean }
+  ): Promise<ProjectDeleteResult> {
     const target = projects.find((p) => p.id === projectId)
     if (!target) return { ok: false, message: 'Project not found.' }
 
@@ -2294,6 +2320,7 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
         projectId,
         tenantId: activeTenant.id,
         actorUserId: activeUser.id,
+        force: options?.force,
       })
       if (res?.ok) {
         if (res.archivedOnly) {
@@ -2303,15 +2330,26 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
           return {
             ok: true,
             archivedOnly: true,
+            canForceDelete: res.canForceDelete,
+            workSessionsCount: res.workSessionsCount,
+            timesheetsCount: res.timesheetsCount,
+            invoiceDraftsCount: res.invoiceDraftsCount,
             message: res.message ?? `Project ${target.code} archived.`,
           }
         }
         setProjects((prev) => prev.filter((p) => p.id !== projectId))
         setTasks((prev) => prev.filter((t) => t.projectId !== projectId))
         setSprints((prev) => prev.filter((s) => s.projectId !== projectId))
+        if (options?.force) {
+          setTimesheetLines((prev) => prev.filter((l) => l.projectId !== projectId))
+        }
         return { ok: true, message: res.message ?? `Project ${target.code} deleted.` }
       }
-      return { ok: false, message: res?.error ?? 'Failed to delete project.' }
+      return {
+        ok: false,
+        code: res?.code,
+        message: res?.error ?? 'Failed to delete project.',
+      }
     }
 
     setProjects((prev) => prev.filter((p) => p.id !== projectId))
@@ -2580,15 +2618,29 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  async function deleteTask(taskId: string): Promise<{ ok: boolean; message: string }> {
+  async function deleteTask(
+    taskId: string,
+    options?: { force?: boolean }
+  ): Promise<TaskDeleteResult> {
     const target = tasks.find((t) => t.id === taskId)
     if (!target) return { ok: false, message: 'Task not found' }
 
     if (prismaStatus.connected) {
-      const res = await deleteTaskViaPrisma({ taskId })
+      const res = await deleteTaskViaPrisma({
+        taskId,
+        force: options?.force,
+        tenantId: activeTenant.id,
+        actorUserId: activeUser.id,
+      })
       if (!res?.ok) {
         return {
           ok: false,
+          code: res?.code,
+          canForceDelete: res?.canForceDelete,
+          workSessionsCount: res?.workSessionsCount,
+          timeSegmentsCount: res?.timeSegmentsCount,
+          timesheetLinesCount: res?.timesheetLinesCount,
+          lockedOrProtectedLinesCount: res?.lockedOrProtectedLinesCount,
           message:
             res?.error ??
             `Failed to delete task ${target.code}. Please try again.`,
@@ -2601,8 +2653,61 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
         .filter((t) => t.id !== taskId)
         .map((t) => (t.parentTaskId === taskId ? { ...t, parentTaskId: undefined } : t))
     )
-    appendAudit('TASK_DELETED', `tasks:${target.code}`, `Deleted task ${target.title}`)
-    return { ok: true, message: `Task ${target.code} deleted successfully.` }
+    if (options?.force) {
+      setTimesheetLines((prev) => prev.filter((l) => l.taskId !== taskId))
+    }
+    appendAudit(
+      options?.force ? 'TASK_FORCE_DELETED' : 'TASK_DELETED',
+      `tasks:${target.code}`,
+      options?.force
+        ? `Force-deleted task ${target.title} and associated unbilled sessions`
+        : `Deleted task ${target.title}`
+    )
+    return {
+      ok: true,
+      message: options?.force
+        ? `Task ${target.code} and unbilled sessions permanently deleted.`
+        : `Task ${target.code} deleted successfully.`,
+    }
+  }
+
+  async function archiveTask(
+    taskId: string,
+    archived: boolean
+  ): Promise<{ ok: boolean; message: string }> {
+    const target = tasks.find((t) => t.id === taskId)
+    if (!target) return { ok: false, message: 'Task not found' }
+
+    if (prismaStatus.connected) {
+      const res = await archiveTaskViaPrisma({
+        taskId,
+        archived,
+        tenantId: activeTenant.id,
+        actorUserId: activeUser.id,
+      })
+      if (!res?.ok) {
+        return {
+          ok: false,
+          message: res?.error ?? `Failed to ${archived ? 'archive' : 'restore'} task ${target.code}.`,
+        }
+      }
+    }
+
+    const nowIso = new Date().toISOString()
+    setTasks((prev) =>
+      prev.map((t) => (t.id === taskId ? { ...t, isArchived: archived, updatedAt: nowIso } : t))
+    )
+    appendAudit(
+      archived ? 'TASK_ARCHIVED' : 'TASK_RESTORED',
+      `tasks:${target.code}`,
+      archived ? `Archived task ${target.title}` : `Restored archived task ${target.title}`
+    )
+    return {
+      ok: true,
+      message: archived
+        ? `Task ${target.code} archived. Logged time & billing history preserved.`
+        : `Task ${target.code} restored to board.`,
+    }
   }
 
   function updateTaskStatus(taskId: string, status: TaskRecord['status']) {
@@ -3998,6 +4103,7 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
         updateTask,
         reorderTasks,
         deleteTask,
+        archiveTask,
         updateTaskStatus,
         assignTaskMembers,
         addTaskAttachment,

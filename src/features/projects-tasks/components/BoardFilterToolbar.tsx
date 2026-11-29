@@ -23,6 +23,9 @@ export function BoardFilterToolbar({
   onChangeSwimlaneMode,
   totalCount,
   filteredCount,
+  archivedCount = 0,
+  showArchived = false,
+  onToggleShowArchived,
 }: {
   filters: BoardFilters
   onChangeFilters: (next: BoardFilters) => void
@@ -33,6 +36,9 @@ export function BoardFilterToolbar({
   onChangeSwimlaneMode?: (mode: SwimlaneMode) => void
   totalCount: number
   filteredCount: number
+  archivedCount?: number
+  showArchived?: boolean
+  onToggleShowArchived?: () => void
 }) {
   const activeCount = countActiveFilters(filters)
 
@@ -172,6 +178,21 @@ export function BoardFilterToolbar({
         >
           Over Est.
         </button>
+
+        {archivedCount > 0 && onToggleShowArchived && (
+          <button
+            type="button"
+            onClick={onToggleShowArchived}
+            title={showArchived ? 'Hide archived issues' : 'Include archived issues in view'}
+            className={`px-2.5 py-1.5 rounded-lg text-[11.5px] font-semibold transition cursor-pointer ${
+              showArchived
+                ? 'bg-zinc-800 dark:bg-zinc-200 text-white dark:text-zinc-900'
+                : 'bg-zinc-100 dark:bg-white/[0.05] text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-white/[0.09]'
+            }`}
+          >
+            {showArchived ? `Showing Archived (${archivedCount})` : `Archived (${archivedCount})`}
+          </button>
+        )}
       </div>
 
       {/* Right: Dropdown Filters + Swimlanes + Reset */}
