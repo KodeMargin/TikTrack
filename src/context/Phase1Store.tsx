@@ -299,6 +299,8 @@ export interface NotificationItem {
   | 'invoice_locked'
   title: string
   body: string
+  lineId?: string
+  targetSection?: 'timesheets-review' | 'disputes-appeals' | 'billing-admin'
   readAt: string | null
   createdAt: string
 }
@@ -1482,7 +1484,11 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
     recipientUserId: string,
     type: NotificationItem['type'],
     title: string,
-    body: string
+    body: string,
+    meta?: {
+      lineId?: string
+      targetSection?: NotificationItem['targetSection']
+    }
   ) {
     setNotifications((prev) => [
       {
@@ -1492,6 +1498,8 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
         type,
         title,
         body,
+        lineId: meta?.lineId,
+        targetSection: meta?.targetSection,
         readAt: null,
         createdAt: new Date().toISOString(),
       },
@@ -3518,7 +3526,8 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
         manager.id,
         'clarification_replied',
         `Clarification Replied by ${activeUser.name}`,
-        explanation
+        explanation,
+        { lineId, targetSection: 'timesheets-review' }
       )
     }
   }
@@ -3545,6 +3554,16 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
       )
     )
     appendAudit('DISPUTE_OPENED', `timesheet_lines:${lineId}`, disputeReason)
+    const manager = tenantMembers.find((m) => m.role === 'project_manager')
+    if (manager) {
+      pushNotification(
+        manager.id,
+        'dispute_opened',
+        `Dispute Opened by ${activeUser.name}`,
+        disputeReason,
+        { lineId, targetSection: 'timesheets-review' }
+      )
+    }
   }
 
   function reviewTimesheetLine(
@@ -3617,7 +3636,8 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
           ? 'timesheet_adjusted'
           : 'timesheet_approved',
       `${target.taskCode} Review: ${decision.replace('_', ' ').toUpperCase()}`,
-      reason
+      reason,
+      { lineId, targetSection: 'timesheets-review' }
     )
 
     if (prismaStatus.connected && target.timesheetId) {
@@ -3829,7 +3849,8 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
       target.developerId,
       'clarification_requested',
       `${target.taskCode}: Clarify ${input.startTime}–${input.endTime} (${sliceMins}m)`,
-      q
+      q,
+      { lineId, targetSection: 'timesheets-review' }
     )
 
     return {
@@ -3904,7 +3925,8 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
         manager.id,
         'clarification_replied',
         `${target.taskCode}: Reply for ${range.startTime}–${range.endTime}`,
-        clean
+        clean,
+        { lineId, targetSection: 'timesheets-review' }
       )
     }
 
@@ -3991,6 +4013,19 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
       'SUBRANGE_CLARIFICATION_RESOLVED',
       `timesheet_lines:${lineId}`,
       `${outcome === 'approved_slice' ? 'Approved' : 'Excluded'} ${range.startTime}–${range.endTime} (${range.durationMinutes}m)`
+    )
+
+    pushNotification(
+      target.developerId,
+      outcome === 'approved_slice' ? 'timesheet_approved' : 'timesheet_adjusted',
+      `${target.taskCode}: ${range.startTime}–${range.endTime} ${
+        outcome === 'approved_slice' ? 'Approved' : 'Excluded'
+      }`,
+      resolutionNote?.trim() ||
+        (outcome === 'approved_slice'
+          ? `${activeUser.name} approved your ${range.durationMinutes}m slice.`
+          : `${activeUser.name} excluded the ${range.durationMinutes}m slice.`),
+      { lineId, targetSection: 'timesheets-review' }
     )
 
     return {

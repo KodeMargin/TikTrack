@@ -53,8 +53,21 @@ const INPUT_CLS =
 
 const LABEL_CLS = 'block text-[11px] font-semibold text-zinc-600 dark:text-zinc-400 mb-1'
 
-export function DisputesAndAppealsView() {
-  const { activeTenant, activeUser, members, timesheetLines } = usePhase1Store()
+export interface DisputesAndAppealsViewProps {
+  onOpenTimesheetLine?: (lineId: string) => void
+}
+
+export function DisputesAndAppealsView({
+  onOpenTimesheetLine,
+}: DisputesAndAppealsViewProps = {}) {
+  const {
+    activeTenant,
+    activeUser,
+    members,
+    timesheetLines,
+    respondToClarification,
+    respondToSubRangeClarification,
+  } = usePhase1Store()
   const { evidenceArtifacts } = usePhase2Store()
   const {
     activeRuleSet,
@@ -80,6 +93,8 @@ export function DisputesAndAppealsView() {
 
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({})
   const [replyArtifacts, setReplyArtifacts] = useState<Record<string, string>>({})
+  const [tsSliceReplies, setTsSliceReplies] = useState<Record<string, string>>({})
+  const [tsWholeReplies, setTsWholeReplies] = useState<Record<string, string>>({})
   const [escalateReviewerByDispute, setEscalateReviewerByDispute] = useState<
     Record<string, string>
   >({})
@@ -113,6 +128,13 @@ export function DisputesAndAppealsView() {
     activeUser.role === 'project_manager' ||
     activeUser.role === 'tenant_owner' ||
     activeUser.role === 'auditor'
+
+  const openTimesheetClarifications = timesheetLines.filter((l) => {
+    if (l.isLocked) return false
+    if (!isManagerOrAuditor && l.developerId !== activeUser.id) return false
+    const hasOpenSlices = (l.clarificationRanges ?? []).some((r) => r.status === 'open')
+    return l.evidenceStatus === 'needs_clarification' || hasOpenSlices
+  })
 
   function handleOpenDispute(e: React.FormEvent) {
     e.preventDefault()
@@ -198,6 +220,180 @@ export function DisputesAndAppealsView() {
           </button>
         </div>
       </div>
+
+      {/* Open Timesheet Clarifications (Unified visibility between /timesheets and /disputes) */}
+      {openTimesheetClarifications.length > 0 && (
+        <section
+          aria-label="Open timesheet clarifications"
+          className="rounded-2xl bg-amber-500/[0.06] dark:bg-amber-500/[0.09] ring-1 ring-amber-500/25 p-5 space-y-3.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="h-2 w-2 rounded-full bg-amber-500 animate-pulse" />
+              <h3 className="text-sm font-bold text-zinc-900 dark:text-white">
+                Timesheet Clarifications Awaiting Reply
+              </h3>
+              <span className="rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-200 px-2 py-0.5 text-[11px] font-bold">
+                {openTimesheetClarifications.length}
+              </span>
+            </div>
+            <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+              Questions asked during timesheet review — reply directly here or jump to the entry.
+            </p>
+          </div>
+
+          <div className="space-y-3">
+            {openTimesheetClarifications.map((line) => {
+              const openSlices = (line.clarificationRanges ?? []).filter(
+                (r) => r.status === 'open'
+              )
+              const isOwnLine = line.developerId === activeUser.id
+              const wholeReply = (tsWholeReplies[line.id] ?? '').trim()
+
+              return (
+                <div
+                  key={line.id}
+                  className="rounded-xl bg-white dark:bg-[#131319] ring-1 ring-zinc-950/[0.06] dark:ring-white/[0.08] p-4 space-y-3 text-xs"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono font-bold text-[#6d25da] dark:text-[#c5a8f0] bg-[#6d25da]/10 px-2 py-0.5 rounded-md">
+                          {line.taskCode}
+                        </span>
+                        <span className="font-semibold text-zinc-900 dark:text-white">
+                          {line.taskTitle}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                        {isManagerOrAuditor && (
+                          <>
+                            <span className="font-medium text-zinc-700 dark:text-zinc-300">
+                              {line.developerName}
+                            </span>{' '}
+                            ·{' '}
+                          </>
+                        )}
+                        <span className="font-mono">
+                          {line.workDate} · {line.startTime}–{line.endTime} ({line.claimedMinutes}m)
+                        </span>
+                      </div>
+                    </div>
+
+                    {onOpenTimesheetLine && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenTimesheetLine(line.id)}
+                        className="px-2.5 py-1.5 rounded-lg bg-zinc-100 hover:bg-zinc-200/80 dark:bg-white/[0.06] dark:hover:bg-white/[0.1] text-[11px] font-semibold text-zinc-700 dark:text-zinc-200 transition cursor-pointer"
+                      >
+                        Open in Timesheets →
+                      </button>
+                    )}
+                  </div>
+
+                  {openSlices.length > 0 ? (
+                    <div className="space-y-2">
+                      {openSlices.map((cr) => {
+                        const sliceReply = (tsSliceReplies[cr.id] ?? '').trim()
+                        return (
+                          <div
+                            key={cr.id}
+                            className="rounded-xl bg-amber-500/[0.06] dark:bg-amber-500/[0.08] ring-1 ring-amber-500/20 p-3 space-y-2"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-mono font-bold text-amber-800 dark:text-amber-300">
+                                {cr.startTime}–{cr.endTime} · {cr.durationMinutes}m
+                              </span>
+                              <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                                Asked by <strong>{cr.requestedBy}</strong>
+                              </span>
+                            </div>
+                            <p className="text-zinc-800 dark:text-zinc-200 leading-relaxed">
+                              {cr.question}
+                            </p>
+                            {isOwnLine && (
+                              <div className="flex flex-wrap items-center gap-2 pt-1">
+                                <input
+                                  type="text"
+                                  aria-label={`Explain ${cr.startTime} to ${cr.endTime} for ${line.taskCode}`}
+                                  placeholder={`Explain ${cr.startTime}–${cr.endTime} (min 5 chars)...`}
+                                  value={tsSliceReplies[cr.id] ?? ''}
+                                  onChange={(e) =>
+                                    setTsSliceReplies((p) => ({ ...p, [cr.id]: e.target.value }))
+                                  }
+                                  className="flex-1 min-w-48 rounded-lg bg-white dark:bg-zinc-950 ring-1 ring-zinc-200 dark:ring-white/10 px-3 py-1.5 text-xs text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#702fe3]"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={sliceReply.length < 5}
+                                  onClick={() => {
+                                    const res = respondToSubRangeClarification(
+                                      line.id,
+                                      cr.id,
+                                      sliceReply
+                                    )
+                                    setBanner({ ok: res.ok, text: res.message })
+                                    if (res.ok) {
+                                      setTsSliceReplies((p) => ({ ...p, [cr.id]: '' }))
+                                    }
+                                  }}
+                                  className="px-3 py-1.5 rounded-lg bg-[#702fe3] hover:bg-[#5f21cc] disabled:opacity-45 text-white font-semibold cursor-pointer transition"
+                                >
+                                  Reply to Slice
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {line.managerComment && (
+                        <p className="rounded-lg bg-zinc-50 dark:bg-white/[0.04] px-3 py-2 text-zinc-700 dark:text-zinc-300">
+                          <span className="font-semibold text-amber-700 dark:text-amber-300">
+                            Reviewer question:{' '}
+                          </span>
+                          {line.managerComment}
+                        </p>
+                      )}
+                      {isOwnLine && (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            type="text"
+                            aria-label={`Clarification reply for ${line.taskCode}`}
+                            placeholder="Write your clarification (min 5 chars)..."
+                            value={tsWholeReplies[line.id] ?? ''}
+                            onChange={(e) =>
+                              setTsWholeReplies((p) => ({ ...p, [line.id]: e.target.value }))
+                            }
+                            className="flex-1 min-w-48 rounded-lg bg-zinc-50 dark:bg-zinc-950 ring-1 ring-zinc-200 dark:ring-white/10 px-3 py-1.5 text-xs text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#702fe3]"
+                          />
+                          <button
+                            type="button"
+                            disabled={wholeReply.length < 5}
+                            onClick={() => {
+                              respondToClarification(line.id, wholeReply)
+                              setTsWholeReplies((p) => ({ ...p, [line.id]: '' }))
+                              setBanner({
+                                ok: true,
+                                text: `Clarification added to ${line.taskCode}.`,
+                              })
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:opacity-45 text-white font-semibold cursor-pointer transition"
+                          >
+                            Send Clarification
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Open Clarification / Appeal Form */}
       <form onSubmit={handleOpenDispute} className={`${CARD_CLS} space-y-4`}>

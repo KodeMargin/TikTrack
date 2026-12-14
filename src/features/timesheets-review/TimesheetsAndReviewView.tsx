@@ -124,9 +124,17 @@ function readTimesheetUrlParams(): {
   dev: string
   status: string
   period: PeriodPreset
+  line: string | null
 } {
   if (typeof window === 'undefined') {
-    return { view: 'entries', project: 'all', dev: 'all', status: 'all', period: 'all' }
+    return {
+      view: 'entries',
+      project: 'all',
+      dev: 'all',
+      status: 'all',
+      period: 'all',
+      line: null,
+    }
   }
   const params = new URLSearchParams(window.location.search)
   const rawView = params.get('view') as ViewMode | null
@@ -137,6 +145,7 @@ function readTimesheetUrlParams(): {
     dev: params.get('dev') || 'all',
     status: params.get('status') || 'all',
     period: rawPeriod && VALID_PERIODS.includes(rawPeriod) ? rawPeriod : 'all',
+    line: params.get('line') || null,
   }
 }
 
@@ -318,7 +327,19 @@ interface PendingDisputeConfirm {
   reason: string
 }
 
-export function TimesheetsAndReviewView() {
+export interface TimesheetsAndReviewViewProps {
+  focusRequest?: {
+    lineId?: string
+    status?: string
+    token: number
+  } | null
+  onConsumeFocusRequest?: () => void
+}
+
+export function TimesheetsAndReviewView({
+  focusRequest,
+  onConsumeFocusRequest,
+}: TimesheetsAndReviewViewProps = {}) {
   const {
     activeTenant,
     activeUser,
@@ -380,6 +401,10 @@ export function TimesheetsAndReviewView() {
   const [searchQuery, setSearchQuery] = useState<string>('')
   const [focusQueueMode, setFocusQueueMode] = useState(false)
   const [focusedIndex, setFocusedIndex] = useState(0)
+  const [highlightedLineId, setHighlightedLineId] = useState<string | null>(
+    () => initialUrl.line
+  )
+  const [handledFocusToken, setHandledFocusToken] = useState<number | null>(null)
 
   // Progressive disclosure state per card
   const [expandedDetails, setExpandedDetails] = useState<Record<string, boolean>>({})
@@ -390,6 +415,99 @@ export function TimesheetsAndReviewView() {
   const [draftEditTab, setDraftEditTab] = useState<Record<string, 'edit' | 'split'>>({})
   const [collapsedDevGroups, setCollapsedDevGroups] = useState<Record<string, boolean>>({})
   const [evidenceDrawerLineId, setEvidenceDrawerLineId] = useState<string | null>(null)
+
+  // Handle incoming deep-link navigation (from header notifications or Disputes page)
+  if (focusRequest && focusRequest.token !== handledFocusToken) {
+    setHandledFocusToken(focusRequest.token)
+    setViewMode('entries')
+    setFilterProjectId('all')
+    setFilterDeveloperId('all')
+    setPeriodPreset('all')
+    setCustomStart('')
+    setCustomEnd('')
+    setSearchQuery('')
+    setFocusQueueMode(false)
+    if (focusRequest.lineId) {
+      setFilterStatus('all')
+      setHighlightedLineId(focusRequest.lineId)
+      const targetLine = timesheetLines.find((l) => l.id === focusRequest.lineId)
+      const hasOpenSlices = (targetLine?.clarificationRanges ?? []).some(
+        (r) => r.status === 'open'
+      )
+      if (
+        targetLine &&
+        targetLine.developerId === activeUser.id &&
+        !targetLine.isLocked &&
+        targetLine.evidenceStatus === 'needs_clarification' &&
+        !hasOpenSlices
+      ) {
+        setOpenClarifyId(targetLine.id)
+      }
+    } else if (focusRequest.status) {
+      setFilterStatus(focusRequest.status)
+    }
+  }
+
+  useEffect(() => {
+    if (!focusRequest) return
+    const timerId = window.setTimeout(() => {
+      onConsumeFocusRequest?.()
+    }, 0)
+    return () => window.clearTimeout(timerId)
+  }, [focusRequest, onConsumeFocusRequest])
+
+  useEffect(() => {
+    if (!highlightedLineId) return
+    const rafId = window.requestAnimationFrame(() => {
+      const el = cardRefs.current[highlightedLineId]
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      }
+    })
+    const clearId = window.setTimeout(() => {
+      setHighlightedLineId((prev) => (prev === highlightedLineId ? null : prev))
+    }, 4500)
+    return () => {
+      window.cancelAnimationFrame(rafId)
+      window.clearTimeout(clearId)
+    }
+  }, [highlightedLineId])
+
+  // Unfiltered count of developer's own entries awaiting clarification reply
+  const myPendingClarificationLines = useMemo(() => {
+    return timesheetLines.filter(
+      (l) =>
+        l.developerId === activeUser.id &&
+        !l.isLocked &&
+        (l.evidenceStatus === 'needs_clarification' ||
+          (l.clarificationRanges ?? []).some((r) => r.status === 'open'))
+    )
+  }, [timesheetLines, activeUser.id])
+
+  const myOpenSliceCount = useMemo(() => {
+    return myPendingClarificationLines.reduce(
+      (sum, l) =>
+        sum + (l.clarificationRanges ?? []).filter((r) => r.status === 'open').length,
+      0
+    )
+  }, [myPendingClarificationLines])
+
+  function jumpToClarificationLine(line: TimesheetLineItem, filterToClarifications = false) {
+    setViewMode('entries')
+    setFilterProjectId('all')
+    setFilterDeveloperId('all')
+    setPeriodPreset('all')
+    setCustomStart('')
+    setCustomEnd('')
+    setSearchQuery('')
+    setFocusQueueMode(false)
+    setFilterStatus(filterToClarifications ? 'needs_clarification' : 'all')
+    setHighlightedLineId(line.id)
+    const hasOpenSlices = (line.clarificationRanges ?? []).some((r) => r.status === 'open')
+    if (!hasOpenSlices && line.developerId === activeUser.id && !line.isLocked) {
+      setOpenClarifyId(line.id)
+    }
+  }
 
   // Selective multi-select state
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
@@ -1036,6 +1154,7 @@ export function TimesheetsAndReviewView() {
     const adjustValid = adjustNum !== null && !Number.isNaN(adjustNum)
 
     const clarificationRanges = line.clarificationRanges ?? []
+    const isHighlighted = highlightedLineId === line.id
 
     return (
       <article
@@ -1044,11 +1163,13 @@ export function TimesheetsAndReviewView() {
           cardRefs.current[line.id] = el
         }}
         className={`group rounded-2xl bg-white dark:bg-[#131319] transition-all duration-200 overflow-hidden ${
-          isFocused
-            ? 'ring-2 ring-[#6d25da] shadow-[0_8px_28px_-8px_rgba(109,37,218,0.28)]'
-            : isSelected
-              ? 'ring-2 ring-[#6d25da]/60 bg-[#6d25da]/[0.02] dark:bg-[#6d25da]/[0.06]'
-              : 'ring-1 ring-zinc-950/[0.06] dark:ring-white/[0.08] shadow-[0_1px_2px_rgba(15,5,31,0.03),0_4px_14px_-6px_rgba(15,5,31,0.06)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04),0_6px_18px_-8px_rgba(0,0,0,0.45)] hover:ring-[#6d25da]/25 dark:hover:ring-[#a87ce9]/30'
+          isHighlighted
+            ? 'ring-2 ring-amber-500 shadow-[0_0_0_4px_rgba(245,158,11,0.18),0_10px_28px_-8px_rgba(245,158,11,0.28)]'
+            : isFocused
+              ? 'ring-2 ring-[#6d25da] shadow-[0_8px_28px_-8px_rgba(109,37,218,0.28)]'
+              : isSelected
+                ? 'ring-2 ring-[#6d25da]/60 bg-[#6d25da]/[0.02] dark:bg-[#6d25da]/[0.06]'
+                : 'ring-1 ring-zinc-950/[0.06] dark:ring-white/[0.08] shadow-[0_1px_2px_rgba(15,5,31,0.03),0_4px_14px_-6px_rgba(15,5,31,0.06)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04),0_6px_18px_-8px_rgba(0,0,0,0.45)] hover:ring-[#6d25da]/25 dark:hover:ring-[#a87ce9]/30'
         }`}
       >
         <div className="p-4 sm:p-5 space-y-3.5">
@@ -2148,6 +2269,68 @@ export function TimesheetsAndReviewView() {
           )}
         </div>
       </div>
+
+      {/* Pinned Developer Action Banner: Never miss an asked clarification even under active filters */}
+      {viewMode !== 'reports' && myPendingClarificationLines.length > 0 && (
+        <div
+          role="region"
+          aria-label="Clarifications waiting for your reply"
+          className="rounded-2xl bg-amber-500/[0.08] dark:bg-amber-500/[0.12] ring-1 ring-amber-500/30 p-4 flex flex-col md:flex-row md:items-center justify-between gap-3"
+        >
+          <div className="space-y-1.5 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex h-2 w-2 rounded-full bg-amber-500 animate-pulse" />
+              <span className="text-xs font-bold text-amber-900 dark:text-amber-200">
+                {myPendingClarificationLines.length}{' '}
+                {myPendingClarificationLines.length === 1
+                  ? 'submitted entry is'
+                  : 'submitted entries are'}{' '}
+                waiting for your clarification
+                {myOpenSliceCount > 0
+                  ? ` (${myOpenSliceCount} specific time ${myOpenSliceCount === 1 ? 'slice' : 'slices'})`
+                  : ''}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {myPendingClarificationLines.slice(0, 4).map((l) => {
+                const openSlices = (l.clarificationRanges ?? []).filter(
+                  (r) => r.status === 'open'
+                )
+                const chipLabel =
+                  openSlices.length > 0
+                    ? `${l.taskCode} · ${openSlices[0].startTime}–${openSlices[0].endTime}${
+                        openSlices.length > 1 ? ` (+${openSlices.length - 1})` : ''
+                      }`
+                    : `${l.taskCode} · ${l.workDate}`
+                return (
+                  <button
+                    key={l.id}
+                    type="button"
+                    onClick={() => jumpToClarificationLine(l, false)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/90 dark:bg-[#15151d] hover:bg-amber-500/15 ring-1 ring-amber-500/25 text-[11px] font-semibold text-amber-900 dark:text-amber-200 transition cursor-pointer"
+                  >
+                    <span className="font-mono">{chipLabel}</span>
+                    <span aria-hidden="true">→</span>
+                  </button>
+                )
+              })}
+              {myPendingClarificationLines.length > 4 && (
+                <span className="text-[11px] font-medium text-amber-800/80 dark:text-amber-300/80 px-1">
+                  +{myPendingClarificationLines.length - 4} more
+                </span>
+              )}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => jumpToClarificationLine(myPendingClarificationLines[0], true)}
+            className="shrink-0 px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold shadow-xs transition cursor-pointer"
+          >
+            Review &amp; Reply ({myPendingClarificationLines.length})
+          </button>
+        </div>
+      )}
 
       {/* Verified Work Reports Tab */}
       {viewMode === 'reports' ? (

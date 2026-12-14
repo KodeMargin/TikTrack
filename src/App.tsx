@@ -492,6 +492,7 @@ function DevProofShell() {
     completeFirstTimePasswordChange,
     timer,
     tasks,
+    timesheetLines,
     setTimerTaskAndMode,
     transitionTimer,
     bootstrapLoaded,
@@ -559,8 +560,21 @@ function DevProofShell() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false)
   const [personaMenuOpen, setPersonaMenuOpen] = useState(false)
+  const [pendingTimesheetFocus, setPendingTimesheetFocus] = useState<{
+    lineId?: string
+    status?: string
+    token: number
+  } | null>(null)
   const workspaceMenuRef = useRef<HTMLDivElement>(null)
   const personaMenuRef = useRef<HTMLDivElement>(null)
+
+  const myPendingClarificationsCount = timesheetLines.filter(
+    (l) =>
+      l.developerId === activeUser.id &&
+      !l.isLocked &&
+      (l.evidenceStatus === 'needs_clarification' ||
+        (l.clarificationRanges ?? []).some((r) => r.status === 'open'))
+  ).length
 
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
@@ -617,6 +631,27 @@ function DevProofShell() {
     }
   }
 
+  function openTimesheetTarget(opts?: { lineId?: string; status?: string }) {
+    const target = NAV_ITEMS.find((n) => n.id === 'timesheets-review')
+    if (!target || !canAccessNav(target)) return
+    setActiveSection('timesheets-review')
+    setMobileMenuOpen(false)
+    setNotifOpen(false)
+    setPendingTimesheetFocus({
+      lineId: opts?.lineId,
+      status: opts?.status,
+      token: Date.now(),
+    })
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams()
+      if (opts?.status) params.set('status', opts.status)
+      if (opts?.lineId) params.set('line', opts.lineId)
+      const qs = params.toString()
+      const nextUrl = qs ? `${target.path}?${qs}` : target.path
+      window.history.pushState({}, '', nextUrl)
+    }
+  }
+
   const currentNav = NAV_ITEMS.find((i) => i.id === activeSection) ?? NAV_ITEMS[0]
 
   const renderNavGroup = (group: NavItem['group'], title: string) => {
@@ -648,7 +683,15 @@ function DevProofShell() {
               >
                 {item.icon}
               </span>
-              <span className="truncate">{item.label}</span>
+              <span className="truncate flex-1 text-left">{item.label}</span>
+              {item.id === 'timesheets-review' && myPendingClarificationsCount > 0 && (
+                <span
+                  title={`${myPendingClarificationsCount} clarification${myPendingClarificationsCount === 1 ? '' : 's'} waiting for your reply`}
+                  className="ml-auto inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full text-[10.5px] font-bold bg-amber-500 text-white shadow-[0_2px_8px_rgba(245,158,11,0.45)]"
+                >
+                  {myPendingClarificationsCount}
+                </span>
+              )}
             </button>
           )
         })}
@@ -1300,24 +1343,86 @@ function DevProofShell() {
                       You are all caught up.
                     </div>
                   ) : (
-                    notifications.map((n) => (
-                      <div
-                        key={n.id}
-                        onClick={() => markNotificationRead(n.id)}
-                        className={`p-2.5 rounded-xl text-xs cursor-pointer space-y-0.5 transition ${n.readAt
-                          ? 'bg-zinc-50/80 text-zinc-500 hover:bg-zinc-100/80 dark:bg-white/[0.025] dark:hover:bg-white/[0.045] dark:text-zinc-400'
-                          : 'bg-[#6d25da]/10 text-zinc-800 shadow-[inset_0_0_0_1px_rgba(109,37,218,0.18)] dark:bg-[#6d25da]/18 dark:text-zinc-100 dark:shadow-[inset_0_0_0_1px_rgba(139,81,225,0.28)]'
+                    notifications.map((n) => {
+                      const isClarification = n.type === 'clarification_requested'
+                      const isTimesheetTarget =
+                        n.targetSection === 'timesheets-review' ||
+                        n.type === 'clarification_requested' ||
+                        n.type === 'clarification_replied' ||
+                        n.type === 'timesheet_approved' ||
+                        n.type === 'timesheet_adjusted' ||
+                        n.type === 'missing_timesheet' ||
+                        (n.type === 'dispute_opened' && Boolean(n.lineId))
+                      const actionLabel = isTimesheetTarget
+                        ? isClarification
+                          ? 'Answer in Timesheets →'
+                          : 'View in Timesheets →'
+                        : n.targetSection === 'disputes-appeals' || n.type === 'dispute_opened'
+                          ? 'View in Disputes →'
+                          : n.targetSection === 'billing-admin' || n.type === 'invoice_locked'
+                            ? 'View in Billing →'
+                            : null
+
+                      return (
+                        <button
+                          key={n.id}
+                          type="button"
+                          onClick={() => {
+                            markNotificationRead(n.id)
+                            setNotifOpen(false)
+                            if (isTimesheetTarget) {
+                              openTimesheetTarget({
+                                lineId: n.lineId,
+                                status:
+                                  isClarification && !n.lineId
+                                    ? 'needs_clarification'
+                                    : undefined,
+                              })
+                            } else if (
+                              n.targetSection === 'disputes-appeals' ||
+                              n.type === 'dispute_opened'
+                            ) {
+                              navigateToSection('disputes-appeals')
+                            } else if (
+                              n.targetSection === 'billing-admin' ||
+                              n.type === 'invoice_locked'
+                            ) {
+                              navigateToSection('billing-admin')
+                            }
+                          }}
+                          className={`w-full text-left p-2.5 rounded-xl text-xs cursor-pointer space-y-1 transition ${
+                            n.readAt
+                              ? 'bg-zinc-50/80 text-zinc-500 hover:bg-zinc-100/80 dark:bg-white/[0.025] dark:hover:bg-white/[0.045] dark:text-zinc-400'
+                              : isClarification
+                                ? 'bg-amber-500/10 text-zinc-800 shadow-[inset_0_0_0_1px_rgba(245,158,11,0.28)] hover:bg-amber-500/15 dark:bg-amber-500/15 dark:text-zinc-100'
+                                : 'bg-[#6d25da]/10 text-zinc-800 shadow-[inset_0_0_0_1px_rgba(109,37,218,0.18)] hover:bg-[#6d25da]/15 dark:bg-[#6d25da]/18 dark:text-zinc-100 dark:shadow-[inset_0_0_0_1px_rgba(139,81,225,0.28)]'
                           }`}
-                      >
-                        <div className="flex items-center justify-between font-semibold">
-                          <span>{n.title}</span>
-                          {!n.readAt && (
-                            <span className="h-1.5 w-1.5 rounded-full bg-[#8b51e1]" />
+                        >
+                          <div className="flex items-center justify-between gap-2 font-semibold">
+                            <span className="truncate">{n.title}</span>
+                            {!n.readAt && (
+                              <span
+                                className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                                  isClarification ? 'bg-amber-500' : 'bg-[#8b51e1]'
+                                }`}
+                              />
+                            )}
+                          </div>
+                          <p className="text-[11px] opacity-85 leading-snug">{n.body}</p>
+                          {actionLabel && (
+                            <div
+                              className={`text-[10.5px] font-semibold pt-0.5 ${
+                                isClarification
+                                  ? 'text-amber-700 dark:text-amber-300'
+                                  : 'text-[#6d25da] dark:text-[#c5a8f0]'
+                              }`}
+                            >
+                              {actionLabel}
+                            </div>
                           )}
-                        </div>
-                        <p className="text-[11px] opacity-85 leading-snug">{n.body}</p>
-                      </div>
-                    ))
+                        </button>
+                      )
+                    })
                   )}
                 </div>
               )}
@@ -1372,7 +1477,12 @@ function DevProofShell() {
           ) : (
             <div key={activeSection} className="dp-view-enter">
               <Suspense fallback={<ViewLoadingFallback />}>
-                {activeSection === 'timesheets-review' && <TimesheetsAndReviewView />}
+                {activeSection === 'timesheets-review' && (
+                  <TimesheetsAndReviewView
+                    focusRequest={pendingTimesheetFocus}
+                    onConsumeFocusRequest={() => setPendingTimesheetFocus(null)}
+                  />
+                )}
                 {activeSection === 'reports-analytics' && <ReportsAndAnalyticsView />}
                 {activeSection === 'developer-payments' && <DeveloperPaymentsView />}
                 {activeSection === 'timer-sessions' && <WorkSessionTimerView />}
@@ -1399,7 +1509,11 @@ function DevProofShell() {
                 )}
                 {activeSection === 'timeline-evidence' && <UnifiedTimelineView />}
                 {activeSection === 'verification-ai' && <VerificationAndAiView />}
-                {activeSection === 'disputes-appeals' && <DisputesAndAppealsView />}
+                {activeSection === 'disputes-appeals' && (
+                  <DisputesAndAppealsView
+                    onOpenTimesheetLine={(lineId) => openTimesheetTarget({ lineId })}
+                  />
+                )}
                 {activeSection === 'integrations-devices' && <IntegrationsAndDevicesView />}
                 {activeSection === 'privacy-audit' && <PrivacyAuditView />}
                 {activeSection === 'billing-admin' && <BillingAndAdminView />}
