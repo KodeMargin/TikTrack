@@ -1,6 +1,6 @@
 import { Suspense, lazy, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Toaster } from 'sonner'
-import { notifyError, notifySuccess } from '@/lib/notify'
+import { notifyError, notifySuccess, toast } from '@/lib/notify'
 import { Phase1StoreProvider, usePhase1Store } from '@/context/Phase1Store'
 import { Phase2StoreProvider } from '@/context/Phase2Store'
 import { Phase3StoreProvider } from '@/context/Phase3Store'
@@ -491,6 +491,7 @@ function DevProofShell() {
     signOut,
     completeFirstTimePasswordChange,
     timer,
+    tasks,
     setTimerTaskAndMode,
     transitionTimer,
     bootstrapLoaded,
@@ -1377,10 +1378,22 @@ function DevProofShell() {
                 {activeSection === 'timer-sessions' && <WorkSessionTimerView />}
                 {activeSection === 'projects-tasks' && (
                   <ProjectsTasksView
+                    activeTimerTaskId={timer.taskId}
+                    isTimerRunning={timer.lifecycle === 'running'}
                     onLaunchTimerForTask={(projectId, taskId, mode) => {
+                      const task = tasks.find((t) => t.id === taskId)
                       setTimerTaskAndMode(projectId, taskId, mode)
                       transitionTimer('running')
-                      navigateToSection('timer-sessions')
+                      toast.success(
+                        `Focus timer started${task ? ` on ${task.code}` : ''} (${mode})`,
+                        {
+                          duration: 4500,
+                          action: {
+                            label: 'Open Timer',
+                            onClick: () => navigateToSection('timer-sessions'),
+                          },
+                        }
+                      )
                     }}
                   />
                 )}

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import type { ProjectRecord, SprintRecord } from '@/context/Phase1Store'
 import type { ProjectPermissions, ProjectTab } from '../types'
 
@@ -55,6 +55,8 @@ export function ProjectHeaderBar({
   onOpenNewIssue,
   permissions,
   projectTaskCount,
+  filteredTaskCount,
+  isFiltered,
   backlogTaskCount,
 }: {
   tenantName: string
@@ -69,21 +71,38 @@ export function ProjectHeaderBar({
   onOpenNewIssue: () => void
   permissions: ProjectPermissions
   projectTaskCount: number
+  filteredTaskCount: number
+  isFiltered: boolean
   backlogTaskCount: number
 }) {
   const [switcherOpen, setSwitcherOpen] = useState(false)
   const [projectSearch, setProjectSearch] = useState('')
   const menuRef = useRef<HTMLDivElement>(null)
+  const switcherTriggerRef = useRef<HTMLButtonElement>(null)
+  const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({})
+  const switcherListboxId = useId()
 
   useEffect(() => {
+    if (!switcherOpen) return
     function handleOutside(e: MouseEvent) {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         setSwitcherOpen(false)
       }
     }
+    function handleKey(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        setSwitcherOpen(false)
+        switcherTriggerRef.current?.focus()
+      }
+    }
     document.addEventListener('mousedown', handleOutside)
-    return () => document.removeEventListener('mousedown', handleOutside)
-  }, [])
+    document.addEventListener('keydown', handleKey)
+    return () => {
+      document.removeEventListener('mousedown', handleOutside)
+      document.removeEventListener('keydown', handleKey)
+    }
+  }, [switcherOpen])
 
   const filteredProjects = projects.filter((p) => {
     const q = projectSearch.trim().toLowerCase()
@@ -102,24 +121,44 @@ export function ProjectHeaderBar({
       permissions.canDeleteProject
   )
 
+  function handleTabKeyDown(e: React.KeyboardEvent, idx: number) {
+    let nextIdx: number | null = null
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % visibleTabs.length
+    else if (e.key === 'ArrowLeft')
+      nextIdx = (idx - 1 + visibleTabs.length) % visibleTabs.length
+    else if (e.key === 'Home') nextIdx = 0
+    else if (e.key === 'End') nextIdx = visibleTabs.length - 1
+
+    if (nextIdx !== null) {
+      e.preventDefault()
+      const nextTab = visibleTabs[nextIdx]
+      onSelectTab(nextTab.id)
+      tabRefs.current[nextTab.id]?.focus()
+    }
+  }
+
   return (
-    <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111117] px-5 pt-4 pb-0 space-y-3.5">
+    <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111117] px-4 sm:px-5 pt-4 pb-0 space-y-3">
       {/* Top Row: Project Switcher + Context + Primary CTAs */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-3 min-w-0">
+        <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 min-w-0">
           {/* Searchable Project Switcher Dropdown */}
           <div className="relative" ref={menuRef}>
             <button
+              ref={switcherTriggerRef}
               type="button"
+              aria-haspopup="listbox"
+              aria-expanded={switcherOpen}
+              aria-controls={switcherOpen ? switcherListboxId : undefined}
               onClick={() => setSwitcherOpen((v) => !v)}
-              className="group inline-flex items-center gap-2.5 pl-2 pr-3 py-1.5 rounded-xl bg-zinc-100/80 hover:bg-zinc-200/70 dark:bg-white/[0.05] dark:hover:bg-white/[0.09] transition cursor-pointer"
+              className="group inline-flex items-center gap-2.5 pl-2 pr-3 py-1.5 min-h-[44px] rounded-xl bg-zinc-100/80 hover:bg-zinc-200/70 dark:bg-white/[0.05] dark:hover:bg-white/[0.09] transition cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#6d25da]"
             >
               <span className="h-8 w-8 rounded-lg bg-[#6d25da] text-white font-mono text-xs font-bold flex items-center justify-center shadow-xs shrink-0">
                 {(currentProject?.code || 'PRJ').slice(0, 3)}
               </span>
               <div className="text-left min-w-0">
                 <div className="flex items-center gap-2">
-                  <span className="text-sm font-bold text-zinc-900 dark:text-white truncate max-w-[220px]">
+                  <span className="text-sm font-bold text-zinc-900 dark:text-white truncate max-w-[180px] sm:max-w-[220px]">
                     {currentProject?.name ?? 'No Project Selected'}
                   </span>
                   {currentProject && (
@@ -128,13 +167,14 @@ export function ProjectHeaderBar({
                     </span>
                   )}
                 </div>
-                <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate max-w-[260px]">
+                <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate max-w-[210px] sm:max-w-[260px]">
                   {currentProject
                     ? `${currentProject.clientName} · ${tenantName}`
                     : `${tenantName} Workspace`}
                 </div>
               </div>
               <svg
+                aria-hidden="true"
                 className={`w-4 h-4 text-zinc-400 transition-transform duration-150 ${switcherOpen ? 'rotate-180' : ''}`}
                 viewBox="0 0 24 24"
                 fill="none"
@@ -148,10 +188,16 @@ export function ProjectHeaderBar({
             </button>
 
             {switcherOpen && (
-              <div className="dp-popover-enter absolute left-0 mt-2 w-80 rounded-2xl bg-white dark:bg-[#15151d] shadow-(--dp-shadow-popover) p-2 z-40 border border-zinc-200/80 dark:border-white/[0.08]">
-                <div className="px-2 pb-2">
+              <div
+                id={switcherListboxId}
+                role="listbox"
+                aria-label="Select project"
+                className="dp-popover-enter absolute left-0 mt-2 w-[min(20rem,calc(100vw-2rem))] rounded-2xl bg-white dark:bg-[#15151d] shadow-(--dp-shadow-popover) p-2 z-40 border border-zinc-200/80 dark:border-white/[0.08]"
+              >
+                <div className="px-1.5 pb-2">
                   <input
                     type="search"
+                    aria-label="Filter projects"
                     value={projectSearch}
                     onChange={(e) => setProjectSearch(e.target.value)}
                     placeholder="Switch project or search client..."
@@ -172,6 +218,8 @@ export function ProjectHeaderBar({
                         <button
                           key={proj.id}
                           type="button"
+                          role="option"
+                          aria-selected={selected}
                           onClick={() => {
                             onSelectProject(proj.id)
                             setSwitcherOpen(false)
@@ -227,9 +275,9 @@ export function ProjectHeaderBar({
             )}
           </div>
 
-          {/* Project Status & Active Sprint Indicator Pills */}
+          {/* Project Status & Active Sprint Pills — visible on mobile and desktop */}
           {currentProject && (
-            <div className="hidden md:flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold capitalize ${
                   currentProject.status === 'active'
@@ -259,9 +307,11 @@ export function ProjectHeaderBar({
                   className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[#6d25da]/10 text-[#581eae] dark:bg-[#6d25da]/22 dark:text-[#d8c4f8] hover:bg-[#6d25da]/18 transition cursor-pointer"
                 >
                   <span className="h-1.5 w-1.5 rounded-full bg-[#6d25da] dark:bg-[#a87ce9] animate-pulse" />
-                  <span>{activeSprint.name}</span>
+                  <span className="truncate max-w-[140px] sm:max-w-none">{activeSprint.name}</span>
                   {activeSprint.endDate && (
-                    <span className="opacity-70 font-normal">· ends {activeSprint.endDate}</span>
+                    <span className="hidden sm:inline opacity-70 font-normal">
+                      · ends {activeSprint.endDate}
+                    </span>
                   )}
                 </button>
               )}
@@ -275,7 +325,7 @@ export function ProjectHeaderBar({
             <button
               type="button"
               onClick={onOpenNewProject}
-              className="px-3 py-2 rounded-xl border border-zinc-200 dark:border-white/10 bg-zinc-50 hover:bg-zinc-100 dark:bg-white/[0.04] dark:hover:bg-white/[0.08] text-xs font-semibold text-zinc-800 dark:text-zinc-200 transition cursor-pointer"
+              className="min-h-[38px] px-3 py-2 rounded-xl border border-zinc-200 dark:border-white/10 bg-zinc-50 hover:bg-zinc-100 dark:bg-white/[0.04] dark:hover:bg-white/[0.08] text-xs font-semibold text-zinc-800 dark:text-zinc-200 transition cursor-pointer"
             >
               + New Project
             </button>
@@ -284,9 +334,17 @@ export function ProjectHeaderBar({
             <button
               type="button"
               onClick={onOpenNewIssue}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#6d25da] hover:bg-[#581eae] text-xs font-semibold text-white shadow-sm shadow-[#6d25da]/25 transition cursor-pointer"
+              className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#6d25da] hover:bg-[#581eae] text-xs font-semibold text-white shadow-sm shadow-[#6d25da]/25 transition cursor-pointer"
             >
-              <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.4} strokeLinecap="round">
+              <svg
+                aria-hidden="true"
+                className="w-3.5 h-3.5"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={2.4}
+                strokeLinecap="round"
+              >
                 <path d="M12 5v14M5 12h14" />
               </svg>
               <span>Create Issue</span>
@@ -295,28 +353,51 @@ export function ProjectHeaderBar({
         </div>
       </div>
 
-      {/* Bottom Row: Jira-Style Project Sub-Navigation Tabs */}
-      <div className="flex items-center gap-1 overflow-x-auto -mb-px">
-        {visibleTabs.map((tab) => {
+      {/* Bottom Row: Accessible Project Sub-Navigation Tabs */}
+      <div
+        role="tablist"
+        aria-label="Project views"
+        className="flex items-center gap-1 overflow-x-auto -mb-px"
+      >
+        {visibleTabs.map((tab, idx) => {
           const isActive = activeTab === tab.id
           const badge =
             tab.id === 'board' || tab.id === 'list'
-              ? projectTaskCount
+              ? isFiltered
+                ? `${filteredTaskCount}/${projectTaskCount}`
+                : String(projectTaskCount)
               : tab.id === 'backlog'
-                ? backlogTaskCount
+                ? String(backlogTaskCount)
                 : null
+          const badgeTitle =
+            tab.id === 'board' || tab.id === 'list'
+              ? isFiltered
+                ? `Showing ${filteredTaskCount} of ${projectTaskCount} issues`
+                : `${projectTaskCount} total issues`
+              : tab.id === 'backlog'
+                ? `${backlogTaskCount} issues not assigned to an active/planned sprint`
+                : undefined
+
           return (
             <button
               key={tab.id}
+              ref={(el) => {
+                tabRefs.current[tab.id] = el
+              }}
               type="button"
+              role="tab"
+              aria-selected={isActive}
+              tabIndex={isActive ? 0 : -1}
               onClick={() => onSelectTab(tab.id)}
-              className={`relative inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold whitespace-nowrap transition cursor-pointer ${
+              onKeyDown={(e) => handleTabKeyDown(e, idx)}
+              className={`relative inline-flex items-center gap-2 px-3.5 py-2.5 min-h-[42px] text-xs font-semibold whitespace-nowrap transition cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#6d25da] rounded-t-lg ${
                 isActive
                   ? 'text-[#6d25da] dark:text-[#c5a8f0]'
                   : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
               }`}
             >
               <svg
+                aria-hidden="true"
                 className="w-3.5 h-3.5 shrink-0"
                 viewBox="0 0 24 24"
                 fill="none"
@@ -330,6 +411,7 @@ export function ProjectHeaderBar({
               <span>{tab.label}</span>
               {badge !== null && (
                 <span
+                  title={badgeTitle}
                   className={`font-mono text-[10px] px-1.5 py-0.5 rounded-full ${
                     isActive
                       ? 'bg-[#6d25da]/12 text-[#6d25da] dark:bg-[#6d25da]/25 dark:text-[#d8c4f8]'

@@ -2,7 +2,8 @@ import { useMemo, useState } from 'react'
 import {
   DndContext,
   DragOverlay,
-  PointerSensor,
+  MouseSensor,
+  TouchSensor,
   KeyboardSensor,
   closestCorners,
   useDroppable,
@@ -30,6 +31,7 @@ import {
   sortTasksByBoardOrder,
   type ProjectPermissions,
   type SwimlaneMode,
+  type TaskPriority,
   type TaskStatus,
   type TaskTimeStatsMap,
 } from '../types'
@@ -50,10 +52,11 @@ function DroppableColumnBody({
   return (
     <div
       ref={setNodeRef}
-      className={`transition-colors rounded-xl ${isOver
+      className={`transition-colors rounded-xl ${
+        isOver
           ? 'bg-[#6d25da]/[0.07] dark:bg-[#6d25da]/[0.14] ring-2 ring-inset ring-[#6d25da]/40'
           : ''
-        } ${className}`}
+      } ${className}`}
     >
       {children}
     </div>
@@ -69,6 +72,34 @@ interface SwimlaneBucket {
   tasks: TaskRecord[]
 }
 
+function makeLaneTaskDragId(laneId: string, taskId: string): string {
+  return `lane::${laneId}::task::${taskId}`
+}
+
+function parseDragId(rawId: string): { taskId: string; laneId: string | null } {
+  if (rawId.startsWith('lane::') && rawId.includes('::task::')) {
+    const [lanePart, taskPart] = rawId.slice('lane::'.length).split('::task::')
+    return { laneId: lanePart || null, taskId: taskPart || rawId }
+  }
+  return { laneId: null, taskId: rawId }
+}
+
+function parseDroppableId(rawId: string): { laneId: string | null; status: TaskStatus | null } {
+  if (rawId.startsWith('lane::') && rawId.includes('::col::')) {
+    const [lanePart, statusPart] = rawId.slice('lane::'.length).split('::col::')
+    if (BOARD_COLUMNS.some((c) => c.status === statusPart)) {
+      return { laneId: lanePart || null, status: statusPart as TaskStatus }
+    }
+  }
+  if (rawId.startsWith('col:')) {
+    const statusPart = rawId.slice('col:'.length)
+    if (BOARD_COLUMNS.some((c) => c.status === statusPart)) {
+      return { laneId: null, status: statusPart as TaskStatus }
+    }
+  }
+  return { laneId: null, status: null }
+}
+
 export function KanbanBoardView({
   project,
   tasks,
@@ -77,8 +108,12 @@ export function KanbanBoardView({
   taskTimeStats,
   swimlaneMode,
   permissions,
+  activeTimerTaskId,
+  isTimerRunning = false,
   onSelectTask,
   onReorderTasks,
+  onUpdateTask,
+  onAssignMembers,
   onQuickCreate,
   onLaunchTimer,
 }: {
@@ -89,19 +124,27 @@ export function KanbanBoardView({
   taskTimeStats: TaskTimeStatsMap
   swimlaneMode: SwimlaneMode
   permissions: ProjectPermissions
+  activeTimerTaskId?: string | null
+  isTimerRunning?: boolean
   onSelectTask: (taskId: string) => void
   onReorderTasks: (
     items: { taskId: string; status?: TaskStatus; boardOrder: number }[]
   ) => void
+  onUpdateTask: (taskId: string, patch: Partial<Omit<TaskRecord, 'id' | 'tenantId'>>) => void
+  onAssignMembers: (taskId: string, memberIds: string[]) => void
   onQuickCreate: (status: TaskStatus, title: string, issueType: TaskIssueType) => void
   onLaunchTimer: (projectId: string, taskId: string, mode: WorkMode) => void
 }) {
-  const [activeDragId, setActiveDragId] = useState<string | null>(null)
+  const [activeDragTaskId, setActiveDragTaskId] = useState<string | null>(null)
   const [collapsedLanes, setCollapsedLanes] = useState<Record<string, boolean>>({})
 
+  // Separate Mouse + Touch sensors so mobile vertical scrolling doesn't accidentally grab cards
   const sensors = useSensors(
-    useSensor(PointerSensor, {
+    useSensor(MouseSensor, {
       activationConstraint: { distance: 6 },
+    }),
+    useSensor(TouchSensor, {
+      activationConstraint: { delay: 220, tolerance: 8 },
     }),
     useSensor(KeyboardSensor, {
       coordinateGetter: sortableKeyboardCoordinates,
@@ -136,7 +179,7 @@ export function KanbanBoardView({
         label: `${p.label} Priority`,
         priority: p.value,
         tasks: tasks.filter((t) => t.priority === p.value),
-      })).filter((lane) => lane.tasks.length > 0)
+      }))
     }
 
     if (swimlaneMode === 'assignee') {
@@ -151,7 +194,7 @@ export function KanbanBoardView({
         .filter((lane) => lane.tasks.length > 0)
 
       const unassigned = tasks.filter((t) => t.assignedMemberIds.length === 0)
-      if (unassigned.length > 0) {
+      if (unassigned.length > 0 || lanes.length > 0) {
         lanes.push({
           id: 'assignee:unassigned',
           label: 'Unassigned',
@@ -196,49 +239,82 @@ export function KanbanBoardView({
     return lanes
   }, [swimlaneMode, tasks, activeMembers, allProjectTasks])
 
-  const activeDragTask = activeDragId ? taskById.get(activeDragId) ?? null : null
+  const activeDragTask = activeDragTaskId ? taskById.get(activeDragTaskId) ?? null : null
 
   function handleDragStart(event: DragStartEvent) {
-    setActiveDragId(String(event.active.id))
+    const parsed = parseDragId(String(event.active.id))
+    setActiveDragTaskId(parsed.taskId)
   }
 
   function handleDragEnd(event: DragEndEvent) {
-    setActiveDragId(null)
+    setActiveDragTaskId(null)
     if (!permissions.canChangeTaskStatus) return
 
     const { active, over } = event
     if (!over) return
 
-    const draggedId = String(active.id)
-    const overId = String(over.id)
-    if (draggedId === overId) return
+    const activeRaw = String(active.id)
+    const overRaw = String(over.id)
+    if (activeRaw === overRaw) return
 
+    const { taskId: draggedId, laneId: sourceLaneId } = parseDragId(activeRaw)
     const draggedTask = taskById.get(draggedId)
     if (!draggedTask) return
 
-    // Resolve target status from droppable column ID ("col:active" or "lane:...:col:active") or target task card
-    let targetStatus: TaskStatus | null = null
-    if (overId.includes('col:')) {
-      const statusPart = overId.split('col:').pop() as TaskStatus
-      if (BOARD_COLUMNS.some((c) => c.status === statusPart)) {
-        targetStatus = statusPart
-      }
-    } else {
-      const overTask = taskById.get(overId)
-      if (overTask) {
-        targetStatus = overTask.status
-      }
-    }
+    const droppableParsed = parseDroppableId(overRaw)
+    const overDragParsed = droppableParsed.status ? null : parseDragId(overRaw)
+    const overTaskId = overDragParsed?.taskId ?? null
+    const targetLaneId = droppableParsed.status
+      ? droppableParsed.laneId
+      : overDragParsed?.laneId ?? null
+    const targetStatus: TaskStatus | null = droppableParsed.status
+      ? droppableParsed.status
+      : overTaskId
+        ? taskById.get(overTaskId)?.status ?? null
+        : null
 
     if (!targetStatus) return
+
+    // If dragging across swimlanes, update the grouped property too!
+    if (swimlaneMode !== 'none' && targetLaneId && targetLaneId !== sourceLaneId) {
+      if (targetLaneId.startsWith('priority:') && permissions.canEditTask) {
+        const nextPriority = targetLaneId.slice('priority:'.length) as TaskPriority
+        if (nextPriority !== draggedTask.priority) {
+          onUpdateTask(draggedId, { priority: nextPriority })
+        }
+      } else if (targetLaneId.startsWith('assignee:') && permissions.canAssignTask) {
+        const targetMember = targetLaneId.slice('assignee:'.length)
+        const sourceMember = sourceLaneId?.startsWith('assignee:')
+          ? sourceLaneId.slice('assignee:'.length)
+          : null
+        if (targetMember === 'unassigned') {
+          onAssignMembers(draggedId, [])
+        } else {
+          const withoutSource = sourceMember && sourceMember !== 'unassigned'
+            ? draggedTask.assignedMemberIds.filter((id) => id !== sourceMember)
+            : draggedTask.assignedMemberIds
+          const nextMembers = Array.from(new Set([...withoutSource, targetMember]))
+          onAssignMembers(draggedId, nextMembers)
+        }
+      } else if (targetLaneId.startsWith('parent:') && permissions.canEditTask) {
+        const targetParent = targetLaneId.slice('parent:'.length)
+        if (targetParent === 'standalone') {
+          if (draggedTask.parentTaskId) {
+            onUpdateTask(draggedId, { parentTaskId: undefined })
+          }
+        } else if (targetParent !== draggedId && draggedTask.parentTaskId !== targetParent) {
+          onUpdateTask(draggedId, { parentTaskId: targetParent })
+        }
+      }
+    }
 
     const destColumnTasks = sortTasksByBoardOrder(
       allProjectTasks.filter((t) => t.status === targetStatus && t.id !== draggedId)
     )
 
     let insertIndex = destColumnTasks.length
-    if (!overId.includes('col:')) {
-      const overIndex = destColumnTasks.findIndex((t) => t.id === overId)
+    if (overTaskId) {
+      const overIndex = destColumnTasks.findIndex((t) => t.id === overTaskId)
       if (overIndex >= 0) insertIndex = overIndex
     }
 
@@ -268,16 +344,18 @@ export function KanbanBoardView({
     onReorderTasks(batchUpdates)
   }
 
-  function renderCard(task: TaskRecord) {
+  function renderCard(task: TaskRecord, laneId?: string) {
     const parentTask = task.parentTaskId ? taskById.get(task.parentTaskId) ?? null : null
     const assignedMembers = activeMembers.filter((m) =>
       task.assignedMemberIds.includes(m.id)
     )
     const sub = subtaskStatsByParent.get(task.id) ?? { total: 0, done: 0 }
+    const sortableId = laneId ? makeLaneTaskDragId(laneId, task.id) : task.id
 
     return (
       <SortableIssueCard
-        key={task.id}
+        key={sortableId}
+        sortableId={sortableId}
         task={task}
         parentTask={parentTask}
         subtaskCount={sub.total}
@@ -286,6 +364,7 @@ export function KanbanBoardView({
         stats={taskTimeStats.get(task.id)}
         canDrag={permissions.canChangeTaskStatus}
         canTrackTimer={permissions.canTrackTimer}
+        isTimerActive={isTimerRunning && activeTimerTaskId === task.id}
         onSelect={onSelectTask}
         onLaunchTimer={onLaunchTimer}
       />
@@ -300,7 +379,7 @@ export function KanbanBoardView({
       onDragEnd={handleDragEnd}
     >
       {swimlaneMode === 'none' ? (
-        /* STANDARD 4-COLUMN JIRA BOARD */
+        /* STANDARD 4-COLUMN KANBAN BOARD — constrained inner scroll on xl desktop only (no double scroll on mobile/tablet) */
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3.5 items-stretch">
           {BOARD_COLUMNS.map((col) => {
             const colTasks = sortTasksByBoardOrder(
@@ -317,10 +396,11 @@ export function KanbanBoardView({
             return (
               <div
                 key={col.status}
-                className={`rounded-2xl p-2.5 flex flex-col gap-2.5 h-[calc(100vh-16.5rem)] min-h-[480px] transition-colors ${wipExceeded
+                className={`rounded-2xl p-2.5 flex flex-col gap-2.5 xl:h-[calc(100vh-15.5rem)] xl:min-h-[460px] transition-colors ${
+                  wipExceeded
                     ? 'bg-rose-500/[0.06] dark:bg-rose-950/25 ring-1 ring-rose-500/35'
                     : 'bg-[#eef0f5] dark:bg-white/[0.03] ring-1 ring-zinc-950/[0.04] dark:ring-white/[0.05]'
-                  }`}
+                }`}
               >
                 {/* Column Header */}
                 <div className="px-1.5 pt-0.5 pb-1 shrink-0 space-y-1">
@@ -340,10 +420,11 @@ export function KanbanBoardView({
                               ? `WIP Limit exceeded (${colTasks.length} / ${wipLimit})`
                               : `WIP Limit: max ${wipLimit}`
                           }
-                          className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded-md ${wipExceeded
+                          className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded-md ${
+                            wipExceeded
                               ? 'bg-rose-600 text-white'
                               : 'bg-zinc-200/80 dark:bg-white/[0.08] text-zinc-600 dark:text-zinc-300'
-                            }`}
+                          }`}
                         >
                           MAX {wipLimit}
                         </span>
@@ -370,9 +451,9 @@ export function KanbanBoardView({
                     items={colTasks.map((t) => t.id)}
                     strategy={verticalListSortingStrategy}
                   >
-                    <div className="flex-1 space-y-2.5 overflow-y-auto pr-0.5 pb-1">
+                    <div className="flex-1 space-y-2.5 xl:overflow-y-auto pr-0.5 pb-1">
                       {colTasks.length === 0 ? (
-                        <div className="h-28 flex flex-col items-center justify-center rounded-xl border border-dashed border-zinc-300/80 dark:border-white/[0.08] text-xs text-zinc-400 dark:text-zinc-500 px-3 text-center">
+                        <div className="h-24 flex flex-col items-center justify-center rounded-xl border border-dashed border-zinc-300/80 dark:border-white/[0.08] text-xs text-zinc-400 dark:text-zinc-500 px-3 text-center">
                           <span>Drop issues here</span>
                         </div>
                       ) : (
@@ -402,14 +483,20 @@ export function KanbanBoardView({
       ) : (
         /* SWIMLANE GROUPED BOARD */
         <div className="space-y-4">
-          {/* Sticky Column Headers Row */}
-          <div className="hidden xl:grid xl:grid-cols-4 gap-3.5 px-1">
+          {/* Truly Sticky Column Headers Row (with WIP indicators) */}
+          <div className="hidden xl:grid xl:grid-cols-4 gap-3.5 px-1 sticky top-[4.5rem] z-20 py-1 bg-(--dp-canvas)/95 backdrop-blur-sm">
             {BOARD_COLUMNS.map((col) => {
               const colCount = tasks.filter((t) => t.status === col.status).length
+              const wipLimit = wipLimits[col.status]
+              const wipExceeded = Boolean(wipLimit && wipLimit > 0 && colCount > wipLimit)
               return (
                 <div
                   key={col.status}
-                  className="flex items-center justify-between px-3 py-2 rounded-xl bg-white dark:bg-[#111117] shadow-xs ring-1 ring-zinc-950/[0.05] dark:ring-white/[0.06]"
+                  className={`flex items-center justify-between px-3 py-2 rounded-xl shadow-xs ring-1 ${
+                    wipExceeded
+                      ? 'bg-rose-50 dark:bg-rose-950/50 ring-rose-400/50'
+                      : 'bg-white dark:bg-[#111117] ring-zinc-950/[0.05] dark:ring-white/[0.06]'
+                  }`}
                 >
                   <div className="flex items-center gap-2">
                     <span className={`h-2 w-2 rounded-full ${col.dotClass}`} />
@@ -417,9 +504,22 @@ export function KanbanBoardView({
                       {col.label}
                     </span>
                   </div>
-                  <span className="text-[11px] font-mono font-bold text-zinc-500 dark:text-zinc-400">
-                    {colCount}
-                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {wipLimit && wipLimit > 0 && (
+                      <span
+                        className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded ${
+                          wipExceeded
+                            ? 'bg-rose-600 text-white'
+                            : 'bg-zinc-100 dark:bg-white/[0.08] text-zinc-500 dark:text-zinc-400'
+                        }`}
+                      >
+                        MAX {wipLimit}
+                      </span>
+                    )}
+                    <span className="text-[11px] font-mono font-bold text-zinc-500 dark:text-zinc-400">
+                      {colCount}
+                    </span>
+                  </div>
                 </div>
               )
             })}
@@ -439,6 +539,7 @@ export function KanbanBoardView({
                 >
                   <button
                     type="button"
+                    aria-expanded={!collapsed}
                     onClick={() =>
                       setCollapsedLanes((prev) => ({
                         ...prev,
@@ -449,6 +550,7 @@ export function KanbanBoardView({
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
                       <svg
+                        aria-hidden="true"
                         className={`w-3.5 h-3.5 text-zinc-400 transition-transform ${collapsed ? '-rotate-90' : ''}`}
                         viewBox="0 0 24 24"
                         fill="none"
@@ -483,10 +585,13 @@ export function KanbanBoardView({
                         const cellTasks = sortTasksByBoardOrder(
                           lane.tasks.filter((t) => t.status === col.status)
                         )
+                        const cellSortableIds = cellTasks.map((t) =>
+                          makeLaneTaskDragId(lane.id, t.id)
+                        )
                         return (
                           <DroppableColumnBody
                             key={col.status}
-                            droppableId={`lane:${lane.id}:col:${col.status}`}
+                            droppableId={`lane::${lane.id}::col::${col.status}`}
                             className="rounded-xl bg-[#f1f3f8] dark:bg-white/[0.025] p-2 min-h-[110px] space-y-2"
                           >
                             <div className="xl:hidden flex items-center justify-between text-[10.5px] font-bold uppercase text-zinc-500 px-1 pb-1">
@@ -494,15 +599,15 @@ export function KanbanBoardView({
                               <span>{cellTasks.length}</span>
                             </div>
                             <SortableContext
-                              items={cellTasks.map((t) => t.id)}
+                              items={cellSortableIds}
                               strategy={verticalListSortingStrategy}
                             >
                               {cellTasks.length === 0 ? (
                                 <div className="h-16 flex items-center justify-center text-[11px] text-zinc-400/80 border border-dashed border-zinc-300/60 dark:border-white/[0.05] rounded-lg">
-                                  -
+                                  Drop here
                                 </div>
                               ) : (
-                                cellTasks.map((task) => renderCard(task))
+                                cellTasks.map((task) => renderCard(task, lane.id))
                               )}
                             </SortableContext>
                           </DroppableColumnBody>
@@ -513,6 +618,16 @@ export function KanbanBoardView({
                 </div>
               )
             })
+          )}
+
+          {permissions.canCreateTask && (
+            <div className="max-w-sm">
+              <InlineQuickCreate
+                buttonLabel="Quick create issue in To Do"
+                placeholder="Issue summary..."
+                onCreate={(title, issueType) => onQuickCreate('backlog', title, issueType)}
+              />
+            </div>
           )}
         </div>
       )}
@@ -535,8 +650,8 @@ export function KanbanBoardView({
               )}
               stats={taskTimeStats.get(activeDragTask.id)}
               canTrackTimer={false}
-              onSelect={() => { }}
-              onLaunchTimer={() => { }}
+              onSelect={() => {}}
+              onLaunchTimer={() => {}}
               isDragOverlay
             />
           </div>

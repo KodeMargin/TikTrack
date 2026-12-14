@@ -1,5 +1,4 @@
-import { useEffect, useState } from 'react'
-import { createPortal } from 'react-dom'
+import { useId, useMemo, useState } from 'react'
 import type {
   ProjectRecord,
   SprintRecord,
@@ -10,14 +9,17 @@ import type {
 import type { WorkMode } from '@/types/domain.types'
 import {
   BOARD_COLUMNS,
+  formatDuration,
   generateNextTaskCode,
   getDefaultDueDate,
   ISSUE_TYPE_OPTIONS,
+  parseEstimateInput,
   PRIORITY_OPTIONS,
   WORK_MODE_OPTIONS,
 } from '../types'
 import { MemberAvatar } from './StatusPriorityBadges'
 import { Select } from '@/components/Select'
+import { AccessibleModal, ConfirmDialog } from './AccessibleModal'
 
 export function CreateIssueModal({
   open,
@@ -57,7 +59,7 @@ export function CreateIssueModal({
   const [priority, setPriority] = useState<TaskRecord['priority']>('medium')
   const [parentTaskId, setParentTaskId] = useState(defaultParentTaskId)
   const [sprintId, setSprintId] = useState<string>(defaultSprintId ?? '')
-  const [estimateMinutes, setEstimateMinutes] = useState(120)
+  const [estimateDraft, setEstimateDraft] = useState('2h')
   const [storyPoints, setStoryPoints] = useState<string>('')
   const [defaultWorkMode, setDefaultWorkMode] = useState<WorkMode>('coding')
   const [dueDate, setDueDate] = useState(() => getDefaultDueDate(7))
@@ -66,17 +68,47 @@ export function CreateIssueModal({
   const [assignedMemberIds, setAssignedMemberIds] = useState<string[]>(() =>
     activeMembers.some((m) => m.id === currentUserId) ? [currentUserId] : []
   )
+  const [showAdvanced, setShowAdvanced] = useState(Boolean(defaultParentTaskId))
+  const [formError, setFormError] = useState<string | null>(null)
+  const [confirmDiscard, setConfirmDiscard] = useState(false)
 
-  useEffect(() => {
-    if (!open) return
-    function onKey(e: KeyboardEvent) {
-      if (e.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [open, onClose])
+  const titleId = useId()
+  const summaryId = useId()
+  const descId = useId()
+  const typeId = useId()
+  const priorityId = useId()
+  const statusId = useId()
+  const sprintIdInput = useId()
+  const estimateId = useId()
+  const keyId = useId()
+  const parentId = useId()
+  const modeId = useId()
+  const pointsId = useId()
+  const dueId = useId()
+  const labelsId = useId()
+  const criteriaId = useId()
+
+  const existingCodesSet = useMemo(
+    () => new Set(projectTasks.map((t) => t.code.trim().toUpperCase())),
+    [projectTasks]
+  )
 
   if (!open || !project) return null
+
+  const normalizedCode = code.trim().toUpperCase()
+  const isDuplicateCode = Boolean(normalizedCode && existingCodesSet.has(normalizedCode))
+  const parsedEstimate = parseEstimateInput(estimateDraft)
+  const isDirty = Boolean(
+    title.trim() || description.trim() || acceptanceCriteria.trim() || labelsInput.trim()
+  )
+
+  function requestClose() {
+    if (isDirty) {
+      setConfirmDiscard(true)
+    } else {
+      onClose()
+    }
+  }
 
   function toggleMember(memberId: string) {
     setAssignedMemberIds((prev) =>
@@ -86,7 +118,22 @@ export function CreateIssueModal({
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
-    if (!project || !code.trim() || !title.trim()) return
+    if (!project) return
+    if (!title.trim()) {
+      setFormError('Please enter a short issue summary.')
+      return
+    }
+    if (!normalizedCode) {
+      setFormError('Issue Key is required.')
+      setShowAdvanced(true)
+      return
+    }
+    if (isDuplicateCode) {
+      setFormError(`Issue Key "${normalizedCode}" already exists in ${project.name}.`)
+      setShowAdvanced(true)
+      return
+    }
+    const finalEstimate = parsedEstimate !== null ? Math.max(15, parsedEstimate) : 120
 
     const parsedLabels = Array.from(
       new Set(
@@ -102,7 +149,7 @@ export function CreateIssueModal({
       projectId: project.id,
       parentTaskId: parentTaskId || undefined,
       sprintId: sprintId || null,
-      code: code.trim().toUpperCase(),
+      code: normalizedCode,
       title: title.trim(),
       description: description.trim(),
       acceptanceCriteria:
@@ -112,59 +159,89 @@ export function CreateIssueModal({
       priority,
       labels: parsedLabels,
       storyPoints: parsedPoints !== null && !Number.isNaN(parsedPoints) ? parsedPoints : null,
-      estimateMinutes: Math.max(15, estimateMinutes),
+      estimateMinutes: finalEstimate,
       isBillable,
       defaultWorkMode,
       assignedMemberIds,
       dueDate,
     })
 
-    setTitle('')
-    setDescription('')
-    setAcceptanceCriteria('')
-    setLabelsInput('')
-    setStoryPoints('')
     onClose()
   }
 
   const parentCandidates = projectTasks.filter((t) => !t.parentTaskId)
 
-  return createPortal(
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs"
-      onClick={onClose}
-    >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="dp-popover-enter w-full max-w-2xl rounded-2xl bg-white dark:bg-[#13131b] shadow-(--dp-shadow-popover) overflow-hidden max-h-[90vh] flex flex-col"
+  return (
+    <>
+      <AccessibleModal
+        open={open}
+        onClose={requestClose}
+        ariaLabelledBy={titleId}
+        panelClassName="w-full max-w-2xl rounded-2xl bg-white dark:bg-[#13131b] shadow-(--dp-shadow-popover) overflow-hidden max-h-[90vh] flex flex-col"
       >
         <div className="px-6 py-4 flex items-center justify-between border-b border-zinc-100 dark:border-white/[0.06] shrink-0">
           <div className="flex items-center gap-2.5">
             <span className="font-mono text-xs font-bold px-2 py-0.5 rounded-md bg-[#6d25da]/12 text-[#6d25da] dark:bg-[#6d25da]/25 dark:text-[#c5a8f0]">
-              {project.code}
+              {normalizedCode || project.code}
             </span>
-            <h3 className="text-base font-bold text-zinc-900 dark:text-white">
+            <h3 id={titleId} className="text-base font-bold text-zinc-900 dark:text-white">
               Create Issue
             </h3>
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={requestClose}
             aria-label="Close create issue modal"
-            className="p-1.5 rounded-lg text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-white/[0.07] dark:hover:text-white cursor-pointer"
+            className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-white/[0.07] dark:hover:text-white cursor-pointer"
           >
             ✕
           </button>
         </div>
 
         <form onSubmit={handleSubmit} className="p-6 space-y-4 text-xs overflow-y-auto">
-          {/* Row 1: Issue Type, Key, Status, Priority */}
+          {formError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-3.5 py-2.5 text-xs font-medium text-rose-700 dark:text-rose-300"
+            >
+              {formError}
+            </div>
+          )}
+
+          {/* Core Field 1: Summary */}
+          <div className="space-y-1">
+            <label
+              htmlFor={summaryId}
+              className="block font-semibold text-zinc-700 dark:text-zinc-300"
+            >
+              Summary *
+            </label>
+            <input
+              id={summaryId}
+              type="text"
+              required
+              autoFocus
+              placeholder="Short, action-oriented issue summary..."
+              value={title}
+              onChange={(e) => {
+                setTitle(e.target.value)
+                setFormError(null)
+              }}
+              className="w-full px-3 py-2 text-sm"
+            />
+          </div>
+
+          {/* Core Field 2: Type, Priority, Status, Estimate */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <div className="space-y-1">
-              <label className="block font-semibold text-zinc-600 dark:text-zinc-400">
+              <label
+                htmlFor={typeId}
+                className="block font-semibold text-zinc-600 dark:text-zinc-400"
+              >
                 Issue Type
               </label>
               <Select
+                id={typeId}
                 value={issueType}
                 onChange={(e) => setIssueType(e.target.value as TaskIssueType)}
                 className="w-full"
@@ -178,23 +255,35 @@ export function CreateIssueModal({
             </div>
 
             <div className="space-y-1">
-              <label className="block font-semibold text-zinc-600 dark:text-zinc-400">
-                Issue Key *
+              <label
+                htmlFor={priorityId}
+                className="block font-semibold text-zinc-600 dark:text-zinc-400"
+              >
+                Priority
               </label>
-              <input
-                type="text"
-                required
-                value={code}
-                onChange={(e) => setCode(e.target.value.toUpperCase())}
-                className="w-full px-3 py-2 font-mono uppercase"
-              />
+              <Select
+                id={priorityId}
+                value={priority}
+                onChange={(e) => setPriority(e.target.value as TaskRecord['priority'])}
+                className="w-full"
+              >
+                {PRIORITY_OPTIONS.map((p) => (
+                  <option key={p.value} value={p.value}>
+                    {p.label}
+                  </option>
+                ))}
+              </Select>
             </div>
 
             <div className="space-y-1">
-              <label className="block font-semibold text-zinc-600 dark:text-zinc-400">
+              <label
+                htmlFor={statusId}
+                className="block font-semibold text-zinc-600 dark:text-zinc-400"
+              >
                 Status
               </label>
               <Select
+                id={statusId}
                 value={status}
                 onChange={(e) => setStatus(e.target.value as TaskRecord['status'])}
                 className="w-full"
@@ -208,45 +297,40 @@ export function CreateIssueModal({
             </div>
 
             <div className="space-y-1">
-              <label className="block font-semibold text-zinc-600 dark:text-zinc-400">
-                Priority
-              </label>
-              <Select
-                value={priority}
-                onChange={(e) => setPriority(e.target.value as TaskRecord['priority'])}
-                className="w-full"
-              >
-                {PRIORITY_OPTIONS.map((p) => (
-                  <option key={p.value} value={p.value}>
-                    {p.label}
-                  </option>
-                ))}
-              </Select>
+              <div className="flex items-center justify-between">
+                <label
+                  htmlFor={estimateId}
+                  className="block font-semibold text-zinc-600 dark:text-zinc-400"
+                >
+                  Estimate
+                </label>
+                {parsedEstimate !== null && (
+                  <span className="font-mono text-[10px] text-zinc-400">
+                    {formatDuration(Math.max(15, parsedEstimate))}
+                  </span>
+                )}
+              </div>
+              <input
+                id={estimateId}
+                type="text"
+                placeholder="e.g. 2h or 90m"
+                value={estimateDraft}
+                onChange={(e) => setEstimateDraft(e.target.value)}
+                className="w-full px-3 py-2 font-mono"
+              />
             </div>
           </div>
 
-          {/* Row 2: Summary / Title */}
+          {/* Core Field 3: Description */}
           <div className="space-y-1">
-            <label className="block font-semibold text-zinc-700 dark:text-zinc-300">
-              Summary *
-            </label>
-            <input
-              type="text"
-              required
-              autoFocus
-              placeholder="Short, action-oriented issue summary..."
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              className="w-full px-3 py-2 text-sm"
-            />
-          </div>
-
-          {/* Row 3: Description */}
-          <div className="space-y-1">
-            <label className="block font-semibold text-zinc-700 dark:text-zinc-300">
+            <label
+              htmlFor={descId}
+              className="block font-semibold text-zinc-700 dark:text-zinc-300"
+            >
               Description
             </label>
             <textarea
+              id={descId}
               rows={3}
               placeholder="Technical context, reproduction steps, or implementation notes..."
               value={description}
@@ -255,27 +339,17 @@ export function CreateIssueModal({
             />
           </div>
 
-          {/* Row 4: Acceptance Criteria */}
-          <div className="space-y-1">
-            <label className="block font-semibold text-zinc-700 dark:text-zinc-300">
-              Acceptance Criteria
-            </label>
-            <input
-              type="text"
-              placeholder="Definition of done used during review & timesheet sign-off..."
-              value={acceptanceCriteria}
-              onChange={(e) => setAcceptanceCriteria(e.target.value)}
-              className="w-full px-3 py-2"
-            />
-          </div>
-
-          {/* Row 5: Sprint, Parent / Epic, Work Mode */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          {/* Core Field 4: Sprint + Assignees */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-start">
             <div className="space-y-1">
-              <label className="block font-semibold text-zinc-600 dark:text-zinc-400">
+              <label
+                htmlFor={sprintIdInput}
+                className="block font-semibold text-zinc-600 dark:text-zinc-400"
+              >
                 Sprint
               </label>
               <Select
+                id={sprintIdInput}
                 value={sprintId}
                 onChange={(e) => setSprintId(e.target.value)}
                 className="w-full"
@@ -291,110 +365,10 @@ export function CreateIssueModal({
               </Select>
             </div>
 
-            <div className="space-y-1">
-              <label className="block font-semibold text-zinc-600 dark:text-zinc-400">
-                Parent / Epic
-              </label>
-              <Select
-                value={parentTaskId}
-                onChange={(e) => {
-                  setParentTaskId(e.target.value)
-                  if (e.target.value && issueType === 'task') {
-                    setIssueType('subtask')
-                  }
-                }}
-                className="w-full"
-              >
-                <option value="">Top-Level Issue</option>
-                {parentCandidates.map((pt) => (
-                  <option key={pt.id} value={pt.id}>
-                    {pt.code} · {pt.title.slice(0, 32)}
-                  </option>
-                ))}
-              </Select>
-            </div>
-
-            <div className="space-y-1">
-              <label className="block font-semibold text-zinc-600 dark:text-zinc-400">
-                Default Work Mode
-              </label>
-              <Select
-                value={defaultWorkMode}
-                onChange={(e) => setDefaultWorkMode(e.target.value as WorkMode)}
-                className="w-full capitalize"
-              >
-                {WORK_MODE_OPTIONS.map((m) => (
-                  <option key={m} value={m}>
-                    {m.charAt(0).toUpperCase() + m.slice(1)}
-                  </option>
-                ))}
-              </Select>
-            </div>
-          </div>
-
-          {/* Row 6: Estimate, Story Points, Due Date, Labels */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            <div className="space-y-1">
-              <label className="block font-semibold text-zinc-600 dark:text-zinc-400">
-                Estimate (min)
-              </label>
-              <input
-                type="number"
-                min={15}
-                step={15}
-                value={estimateMinutes}
-                onChange={(e) => setEstimateMinutes(Number(e.target.value))}
-                className="w-full px-3 py-2 font-mono"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <label className="block font-semibold text-zinc-600 dark:text-zinc-400">
-                Story Points
-              </label>
-              <input
-                type="number"
-                min={0}
-                max={100}
-                placeholder="e.g. 3"
-                value={storyPoints}
-                onChange={(e) => setStoryPoints(e.target.value)}
-                className="w-full px-3 py-2 font-mono"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <label className="block font-semibold text-zinc-600 dark:text-zinc-400">
-                Due Date
-              </label>
-              <input
-                type="date"
-                value={dueDate}
-                onChange={(e) => setDueDate(e.target.value)}
-                className="w-full px-3 py-2"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <label className="block font-semibold text-zinc-600 dark:text-zinc-400">
-                Labels (comma)
-              </label>
-              <input
-                type="text"
-                placeholder="api, frontend"
-                value={labelsInput}
-                onChange={(e) => setLabelsInput(e.target.value)}
-                className="w-full px-3 py-2"
-              />
-            </div>
-          </div>
-
-          {/* Row 7: Assignees + Billable */}
-          <div className="flex flex-wrap items-start justify-between gap-4 pt-1">
-            <div className="space-y-1.5 flex-1 min-w-[220px]">
-              <label className="block font-semibold text-zinc-600 dark:text-zinc-400">
-                Assignees (Active Profiles)
-              </label>
+            <div className="sm:col-span-2 space-y-1.5">
+              <span className="block font-semibold text-zinc-600 dark:text-zinc-400">
+                Assignees
+              </span>
               <div className="flex flex-wrap gap-1.5">
                 {activeMembers.map((m) => {
                   const selected = assignedMemberIds.includes(m.id)
@@ -402,6 +376,7 @@ export function CreateIssueModal({
                     <button
                       key={m.id}
                       type="button"
+                      aria-pressed={selected}
                       onClick={() => toggleMember(m.id)}
                       className={`inline-flex items-center gap-1.5 pl-1 pr-2.5 py-1 rounded-full text-[11px] font-medium transition cursor-pointer ${
                         selected
@@ -416,37 +391,232 @@ export function CreateIssueModal({
                 })}
               </div>
             </div>
+          </div>
 
-            <label className="inline-flex items-center gap-2 pt-5 font-semibold text-zinc-700 dark:text-zinc-300 cursor-pointer shrink-0">
-              <input
-                type="checkbox"
-                checked={isBillable}
-                onChange={(e) => setIsBillable(e.target.checked)}
-                className="h-4 w-4 rounded"
-              />
-              <span>Billable to Client</span>
-            </label>
+          {/* Progressive Disclosure: Secondary Planning & Metadata Fields */}
+          <div className="rounded-xl border border-zinc-200/80 dark:border-white/[0.07] bg-zinc-50/70 dark:bg-white/[0.02]">
+            <button
+              type="button"
+              aria-expanded={showAdvanced}
+              onClick={() => setShowAdvanced((v) => !v)}
+              className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs font-semibold text-zinc-700 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white cursor-pointer"
+            >
+              <span>
+                More options{' '}
+                <span className="font-normal text-zinc-400">
+                  (Key, Due Date, Labels, Epic, Story Points, Billing)
+                </span>
+              </span>
+              <svg
+                aria-hidden="true"
+                className={`w-4 h-4 text-zinc-400 transition-transform ${showAdvanced ? 'rotate-180' : ''}`}
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={2}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </button>
+
+            {showAdvanced && (
+              <div className="px-3.5 pb-3.5 pt-2 border-t border-zinc-200/70 dark:border-white/[0.06] space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="space-y-1">
+                    <label
+                      htmlFor={keyId}
+                      className="block font-semibold text-zinc-600 dark:text-zinc-400"
+                    >
+                      Issue Key *
+                    </label>
+                    <input
+                      id={keyId}
+                      type="text"
+                      required
+                      value={code}
+                      onChange={(e) => {
+                        setCode(e.target.value.toUpperCase())
+                        setFormError(null)
+                      }}
+                      className={`w-full px-3 py-2 font-mono uppercase ${
+                        isDuplicateCode ? '!border-rose-500 !ring-rose-500/30' : ''
+                      }`}
+                    />
+                    {isDuplicateCode && (
+                      <p className="text-[10.5px] text-rose-600 dark:text-rose-400">
+                        Key already exists in this project.
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="space-y-1">
+                    <label
+                      htmlFor={parentId}
+                      className="block font-semibold text-zinc-600 dark:text-zinc-400"
+                    >
+                      Parent / Epic
+                    </label>
+                    <Select
+                      id={parentId}
+                      value={parentTaskId}
+                      onChange={(e) => {
+                        setParentTaskId(e.target.value)
+                        if (e.target.value && issueType === 'task') {
+                          setIssueType('subtask')
+                        }
+                      }}
+                      className="w-full"
+                    >
+                      <option value="">Top-Level Issue</option>
+                      {parentCandidates.map((pt) => (
+                        <option key={pt.id} value={pt.id}>
+                          {pt.code} · {pt.title.slice(0, 32)}
+                        </option>
+                      ))}
+                    </Select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label
+                      htmlFor={modeId}
+                      className="block font-semibold text-zinc-600 dark:text-zinc-400"
+                    >
+                      Default Work Mode
+                    </label>
+                    <Select
+                      id={modeId}
+                      value={defaultWorkMode}
+                      onChange={(e) => setDefaultWorkMode(e.target.value as WorkMode)}
+                      className="w-full capitalize"
+                    >
+                      {WORK_MODE_OPTIONS.map((m) => (
+                        <option key={m} value={m}>
+                          {m.charAt(0).toUpperCase() + m.slice(1)}
+                        </option>
+                      ))}
+                    </Select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="space-y-1">
+                    <label
+                      htmlFor={dueId}
+                      className="block font-semibold text-zinc-600 dark:text-zinc-400"
+                    >
+                      Due Date
+                    </label>
+                    <input
+                      id={dueId}
+                      type="date"
+                      value={dueDate}
+                      onChange={(e) => setDueDate(e.target.value)}
+                      className="w-full px-3 py-2"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label
+                      htmlFor={pointsId}
+                      className="block font-semibold text-zinc-600 dark:text-zinc-400"
+                    >
+                      Story Points
+                    </label>
+                    <input
+                      id={pointsId}
+                      type="number"
+                      min={0}
+                      max={100}
+                      placeholder="e.g. 3"
+                      value={storyPoints}
+                      onChange={(e) => setStoryPoints(e.target.value)}
+                      className="w-full px-3 py-2 font-mono"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label
+                      htmlFor={labelsId}
+                      className="block font-semibold text-zinc-600 dark:text-zinc-400"
+                    >
+                      Labels (comma-separated)
+                    </label>
+                    <input
+                      id={labelsId}
+                      type="text"
+                      placeholder="api, frontend"
+                      value={labelsInput}
+                      onChange={(e) => setLabelsInput(e.target.value)}
+                      className="w-full px-3 py-2"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label
+                    htmlFor={criteriaId}
+                    className="block font-semibold text-zinc-600 dark:text-zinc-400"
+                  >
+                    Acceptance Criteria
+                  </label>
+                  <input
+                    id={criteriaId}
+                    type="text"
+                    placeholder="Definition of done used during review & timesheet sign-off..."
+                    value={acceptanceCriteria}
+                    onChange={(e) => setAcceptanceCriteria(e.target.value)}
+                    className="w-full px-3 py-2"
+                  />
+                </div>
+
+                <label className="inline-flex items-center gap-2 pt-1 font-semibold text-zinc-700 dark:text-zinc-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={isBillable}
+                    onChange={(e) => setIsBillable(e.target.checked)}
+                    className="h-4 w-4 rounded"
+                  />
+                  <span>Billable to Client</span>
+                </label>
+              </div>
+            )}
           </div>
 
           {/* Footer */}
           <div className="flex items-center justify-end gap-2 pt-3 border-t border-zinc-100 dark:border-white/[0.06]">
             <button
               type="button"
-              onClick={onClose}
+              onClick={requestClose}
               className="px-3.5 py-2 rounded-xl bg-zinc-100 hover:bg-zinc-200/80 dark:bg-white/[0.06] dark:hover:bg-white/[0.1] font-semibold text-zinc-700 dark:text-zinc-300 cursor-pointer"
             >
               Cancel
             </button>
             <button
               type="submit"
-              className="px-4 py-2 rounded-xl bg-[#6d25da] hover:bg-[#581eae] font-semibold text-white cursor-pointer"
+              disabled={isDuplicateCode}
+              className="px-4 py-2 rounded-xl bg-[#6d25da] hover:bg-[#581eae] disabled:opacity-45 font-semibold text-white cursor-pointer"
             >
               Create Issue
             </button>
           </div>
         </form>
-      </div>
-    </div>,
-    document.body
+      </AccessibleModal>
+
+      <ConfirmDialog
+        open={confirmDiscard}
+        title="Discard draft issue?"
+        description="You have unsaved issue fields. Closing now will discard your draft."
+        confirmLabel="Discard"
+        cancelLabel="Keep Editing"
+        tone="warning"
+        onConfirm={() => {
+          setConfirmDiscard(false)
+          onClose()
+        }}
+        onCancel={() => setConfirmDiscard(false)}
+      />
+    </>
   )
 }

@@ -1,8 +1,9 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import type { ProjectDeleteResult, ProjectRecord, WorkspaceMember } from '@/context/Phase1Store'
 import { BOARD_COLUMNS, type ProjectPermissions, type TaskStatus } from '../types'
 import { MemberAvatar } from '../components/StatusPriorityBadges'
 import { Select } from '@/components/Select'
+import { ConfirmDialog } from '../components/AccessibleModal'
 
 const PROJECT_ROLES = ['lead', 'developer', 'reviewer', 'viewer'] as const
 
@@ -44,9 +45,16 @@ export function ProjectSettingsView({
   const [addMemberUserId, setAddMemberUserId] = useState('')
   const [addMemberRole, setAddMemberRole] = useState<string>('developer')
   const [deleting, setDeleting] = useState(false)
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false)
   const [showForceDelete, setShowForceDelete] = useState(false)
   const [forceConfirmCode, setForceConfirmCode] = useState('')
   const [forceDeleteHint, setForceDeleteHint] = useState<string | null>(null)
+
+  const nameId = useId()
+  const codeId = useId()
+  const clientId = useId()
+  const statusId = useId()
+  const descId = useId()
 
   const projectMembers = project.members ?? []
   const assignedUserIds = new Set(projectMembers.map((pm) => pm.userId))
@@ -91,15 +99,9 @@ export function ProjectSettingsView({
     onNotify({ ok: true, text: 'Member added to project team.' })
   }
 
-  async function handleDelete() {
-    if (
-      !window.confirm(
-        `Are you sure you want to delete/archive "${project.name}" (${project.code})? Projects with logged sessions or billing history are safely archived.`
-      )
-    ) {
-      return
-    }
+  async function executeDelete() {
     setDeleting(true)
+    setConfirmDeleteOpen(false)
     const res = await onDeleteProject(project.id)
     setDeleting(false)
     onNotify({ ok: res.ok, text: res.message })
@@ -129,7 +131,10 @@ export function ProjectSettingsView({
   function handleRestoreProject() {
     const res = onUpdateProject(project.id, { status: 'active' })
     if (res.ok) setStatus('active')
-    onNotify({ ok: res.ok, text: res.ok ? `Project ${project.code} restored to active.` : res.message })
+    onNotify({
+      ok: res.ok,
+      text: res.ok ? `Project ${project.code} restored to active.` : res.message,
+    })
   }
 
   return (
@@ -152,10 +157,14 @@ export function ProjectSettingsView({
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div className="sm:col-span-2 space-y-1">
-              <label className="block font-semibold text-zinc-700 dark:text-zinc-300">
+              <label
+                htmlFor={nameId}
+                className="block font-semibold text-zinc-700 dark:text-zinc-300"
+              >
                 Project Name
               </label>
               <input
+                id={nameId}
                 type="text"
                 required
                 disabled={!permissions.canEditProject}
@@ -166,10 +175,14 @@ export function ProjectSettingsView({
             </div>
 
             <div className="space-y-1">
-              <label className="block font-semibold text-zinc-700 dark:text-zinc-300">
+              <label
+                htmlFor={codeId}
+                className="block font-semibold text-zinc-700 dark:text-zinc-300"
+              >
                 Project Key
               </label>
               <input
+                id={codeId}
                 type="text"
                 required
                 maxLength={10}
@@ -183,10 +196,14 @@ export function ProjectSettingsView({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="space-y-1">
-              <label className="block font-semibold text-zinc-700 dark:text-zinc-300">
+              <label
+                htmlFor={clientId}
+                className="block font-semibold text-zinc-700 dark:text-zinc-300"
+              >
                 Client Organization
               </label>
               <input
+                id={clientId}
                 type="text"
                 required
                 disabled={!permissions.canEditProject}
@@ -197,10 +214,14 @@ export function ProjectSettingsView({
             </div>
 
             <div className="space-y-1">
-              <label className="block font-semibold text-zinc-700 dark:text-zinc-300">
+              <label
+                htmlFor={statusId}
+                className="block font-semibold text-zinc-700 dark:text-zinc-300"
+              >
                 Project Status
               </label>
               <Select
+                id={statusId}
                 disabled={!permissions.canEditProject}
                 value={status}
                 onChange={(e) => setStatus(e.target.value as ProjectRecord['status'])}
@@ -214,10 +235,14 @@ export function ProjectSettingsView({
           </div>
 
           <div className="space-y-1">
-            <label className="block font-semibold text-zinc-700 dark:text-zinc-300">
+            <label
+              htmlFor={descId}
+              className="block font-semibold text-zinc-700 dark:text-zinc-300"
+            >
               Scope &amp; Description
             </label>
             <textarea
+              id={descId}
               rows={3}
               disabled={!permissions.canEditProject}
               value={description}
@@ -258,11 +283,15 @@ export function ProjectSettingsView({
                 key={col.status}
                 className="rounded-xl bg-zinc-50 dark:bg-white/[0.03] p-3 space-y-2"
               >
-                <div className="flex items-center gap-1.5 font-semibold text-zinc-800 dark:text-zinc-200">
+                <label
+                  htmlFor={`wip-${col.status}`}
+                  className="flex items-center gap-1.5 font-semibold text-zinc-800 dark:text-zinc-200"
+                >
                   <span className={`h-2 w-2 rounded-full ${col.dotClass}`} />
                   <span className="truncate">{col.shortLabel}</span>
-                </div>
+                </label>
                 <input
+                  id={`wip-${col.status}`}
                   type="number"
                   min={0}
                   max={99}
@@ -309,6 +338,7 @@ export function ProjectSettingsView({
           {permissions.canEditProject && availableToAdd.length > 0 && (
             <form onSubmit={handleAddMember} className="flex items-center gap-2">
               <Select
+                aria-label="Select workspace member to add"
                 value={addMemberUserId}
                 onChange={(e) => setAddMemberUserId(e.target.value)}
                 className="flex-1 !py-1.5 !text-xs"
@@ -321,6 +351,7 @@ export function ProjectSettingsView({
                 ))}
               </Select>
               <Select
+                aria-label="Select project role for new member"
                 value={addMemberRole}
                 onChange={(e) => setAddMemberRole(e.target.value)}
                 className="w-28 !py-1.5 !text-xs capitalize"
@@ -343,7 +374,7 @@ export function ProjectSettingsView({
 
           {projectMembers.length === 0 ? (
             <p className="text-zinc-400 py-3">
-              No explicit project roster set yet - all active workspace members can participate.
+              No explicit project roster set yet — all active workspace members can participate.
             </p>
           ) : (
             <div className="space-y-2">
@@ -371,6 +402,7 @@ export function ProjectSettingsView({
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
                       <Select
+                        aria-label={`Project role for ${user?.name ?? 'member'}`}
                         disabled={!permissions.canEditProject}
                         value={pm.projectRole}
                         onChange={(e) =>
@@ -387,8 +419,9 @@ export function ProjectSettingsView({
                       {permissions.canEditProject && (
                         <button
                           type="button"
+                          aria-label={`Remove ${user?.name ?? 'member'} from project`}
                           onClick={() => onRemoveMember(project.id, pm.userId)}
-                          className="p-1 rounded-lg text-zinc-400 hover:text-rose-500 cursor-pointer"
+                          className="h-7 w-7 inline-flex items-center justify-center rounded-lg text-zinc-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
                           title="Remove from project"
                         >
                           ✕
@@ -426,7 +459,7 @@ export function ProjectSettingsView({
               <button
                 type="button"
                 disabled={deleting}
-                onClick={() => void handleDelete()}
+                onClick={() => setConfirmDeleteOpen(true)}
                 className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-semibold cursor-pointer"
               >
                 {deleting ? 'Processing...' : `Delete / Archive ${project.code}`}
@@ -457,6 +490,7 @@ export function ProjectSettingsView({
                 <div className="flex items-center gap-2">
                   <input
                     type="text"
+                    aria-label={`Type ${project.code} to confirm force delete`}
                     value={forceConfirmCode}
                     onChange={(e) => setForceConfirmCode(e.target.value)}
                     placeholder={`Type ${project.code}`}
@@ -479,6 +513,19 @@ export function ProjectSettingsView({
           </div>
         )}
       </div>
+
+      {/* Delete / Archive Project Confirmation */}
+      <ConfirmDialog
+        open={confirmDeleteOpen}
+        title={`Delete or archive "${project.name}" (${project.code})?`}
+        description="Projects with logged work sessions, timesheets, or billing history are safely archived. Empty projects are permanently deleted."
+        confirmLabel={`Delete / Archive ${project.code}`}
+        cancelLabel="Cancel"
+        tone="danger"
+        busy={deleting}
+        onConfirm={() => void executeDelete()}
+        onCancel={() => setConfirmDeleteOpen(false)}
+      />
     </div>
   )
 }

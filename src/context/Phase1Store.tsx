@@ -203,6 +203,26 @@ export interface TaskRecord {
   updatedAt?: string
 }
 
+export interface SubRangeClarification {
+  id: string
+  startTime: string
+  endTime: string
+  durationMinutes: number
+  question: string
+  requestedBy: string
+  requestedByRole: UserRole
+  requestedAt: string
+  approvedOtherTimeNow: boolean
+  status: 'open' | 'answered' | 'resolved'
+  resolutionOutcome?: 'approved_slice' | 'excluded_slice'
+  response?: string
+  respondedBy?: string
+  respondedAt?: string
+  resolutionNote?: string
+  resolvedBy?: string
+  resolvedAt?: string
+}
+
 export interface TimesheetLineItem {
   id: string
   timesheetId?: string
@@ -232,6 +252,7 @@ export interface TimesheetLineItem {
   managerComment?: string
   disputeReason?: string
   disputeMessages: { author: string; role: string; text: string; timestamp: string }[]
+  clarificationRanges?: SubRangeClarification[]
   isLocked: boolean
   offlineBatchId?: string
 }
@@ -536,6 +557,7 @@ interface Phase1StoreContextValue {
   updateTaskStatus: (taskId: string, status: TaskRecord['status']) => void
   assignTaskMembers: (taskId: string, memberIds: string[]) => void
   addTaskAttachment: (taskId: string, fileName: string) => void
+  removeTaskAttachment: (taskId: string, fileName: string) => void
   addTaskNote: (taskId: string, contentMarkdown: string, attachmentPaths?: string[]) => void
   deleteTaskNote: (taskId: string, noteId: string) => void
   contractPolicy: ContractBillingPolicy
@@ -543,6 +565,7 @@ interface Phase1StoreContextValue {
   addContractRateVersion: (rate: Omit<ContractRateVersion, 'id'>) => { ok: boolean; message: string }
   timer: ActiveTimerState
   setTimerTaskAndMode: (projectId: string, taskId: string, mode: WorkMode) => void
+  setTimerSessionNote: (note: string) => void
   transitionTimer: (nextState: SessionLifecycleState, note?: string) => void
   toggleOfflineMode: () => void
   resetTimerClock: () => void
@@ -565,7 +588,10 @@ interface Phase1StoreContextValue {
     developerNote: string
   }) => { ok: boolean; message: string }
   timesheetLines: TimesheetLineItem[]
-  submitTimesheetPeriod: (projectId: string) => { ok: boolean; message: string }
+  submitTimesheetPeriod: (
+    projectId?: string,
+    options?: { lineIds?: string[]; ownOnly?: boolean }
+  ) => { ok: boolean; message: string }
   respondToClarification: (lineId: string, explanation: string) => void
   openDisputeOnLine: (lineId: string, disputeReason: string) => void
   reviewTimesheetLine: (
@@ -575,12 +601,49 @@ interface Phase1StoreContextValue {
     adjustedMinutes?: number,
     lockLine?: boolean
   ) => { ok: boolean; message: string }
-  approveUncontestedTimesheetLines: (projectId?: string) => {
+  approveUncontestedTimesheetLines: (
+    projectId?: string,
+    lineIds?: string[]
+  ) => {
     ok: boolean
     approvedCount: number
     heldCount: number
     message: string
   }
+  requestSubRangeClarification: (
+    lineId: string,
+    input: {
+      startTime: string
+      endTime: string
+      question: string
+      approveRestNow?: boolean
+    }
+  ) => { ok: boolean; message: string }
+  respondToSubRangeClarification: (
+    lineId: string,
+    rangeId: string,
+    response: string
+  ) => { ok: boolean; message: string }
+  resolveSubRangeClarification: (
+    lineId: string,
+    rangeId: string,
+    outcome: 'approved_slice' | 'excluded_slice',
+    resolutionNote?: string
+  ) => { ok: boolean; message: string }
+  updateDraftTimesheetLine: (
+    lineId: string,
+    patch: { taskId?: string; workMode?: WorkMode; developerNote?: string }
+  ) => { ok: boolean; message: string }
+  splitDraftTimesheetLine: (
+    lineId: string,
+    input: {
+      splitTime: string
+      secondTaskId: string
+      secondWorkMode?: WorkMode
+      secondNote?: string
+    }
+  ) => { ok: boolean; message: string }
+  lockSelectedTimesheetLines: (lineIds: string[]) => { ok: boolean; message: string }
   resolveDisputeLineAdjust: (
     lineId: string,
     approvedMinutes: number,
@@ -2921,6 +2984,38 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
     )
   }
 
+  function removeTaskAttachment(taskId: string, fileName: string) {
+    const target = tasks.find((t) => t.id === taskId)
+    const notesToDelete = (target?.notes ?? []).filter(
+      (n) =>
+        n.attachmentPaths.includes(fileName) &&
+        n.contentMarkdown.trim() === `Attached link: ${fileName}`
+    )
+    setTasks((prev) =>
+      prev.map((t) =>
+        t.id === taskId
+          ? {
+              ...t,
+              attachments: t.attachments.filter((a) => a !== fileName),
+              notes: (t.notes ?? []).filter(
+                (n) => !notesToDelete.some((dn) => dn.id === n.id)
+              ),
+            }
+          : t
+      )
+    )
+    if (prismaStatus.connected) {
+      for (const note of notesToDelete) {
+        void deleteTaskNoteViaPrisma({ noteId: note.id })
+      }
+    }
+    appendAudit(
+      'TASK_ATTACHMENT_REMOVED',
+      `storage:task-attachments/${activeTenant.id}/${fileName}`,
+      `Removed attachment ${fileName} from task`
+    )
+  }
+
   function updateContractPolicy(next: ContractBillingPolicy) {
     setContractPolicy(next)
     appendAudit(
@@ -2969,6 +3064,21 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
       taskId,
       workMode,
     }))
+  }
+
+  function setTimerSessionNote(note: string) {
+    setTimer((prev) => {
+      const next: ActiveTimerState = {
+        ...prev,
+        sessionNote: note,
+      }
+      try {
+        localStorage.setItem(TIMER_RECOVERY_STORAGE_KEY, JSON.stringify(next))
+      } catch {
+        // Ignore storage errors
+      }
+      return next
+    })
   }
 
   function transitionTimer(nextState: SessionLifecycleState, note?: string) {
@@ -3024,6 +3134,8 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
     setTimer((prev) => {
       const next: ActiveTimerState = {
         ...prev,
+        lifecycle: 'paused',
+        isRunning: false,
         elapsedSeconds: 0,
         breakSeconds: 0,
         accumulatedSeconds: 0,
@@ -3031,6 +3143,7 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
         segmentStartedAtMs: null,
         lastTickAtMs: null,
         sleepGapSeconds: 0,
+        sessionNote: '',
         startedAtIso: new Date().toISOString(),
         recoveredFromCrash: false,
       }
@@ -3075,19 +3188,33 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
     if (activeUser.consentedPolicyVersion !== activeTenant.policyVersion) {
       return {
         ok: false,
-        message: `Cannot record session: Acknowledgment of active policy ${activeTenant.policyVersion} is required (F1-030).`,
+        message: `Please acknowledge tracking policy ${activeTenant.policyVersion} at the top of the page before logging a session.`,
+      }
+    }
+
+    if (!startTime || !endTime || endTime <= startTime) {
+      return {
+        ok: false,
+        message: 'End time must be later than start time.',
+      }
+    }
+
+    const netClaimedMinutes = Math.max(0, Math.round(durationMinutes) - Math.max(0, Math.round(breakMinutes)))
+    if (netClaimedMinutes <= 0) {
+      return {
+        ok: false,
+        message: 'Net claimed duration must be at least 1 minute (Elapsed must exceed Break).',
       }
     }
 
     if (hasTimeOverlap(workDate, startTime, endTime)) {
       return {
         ok: false,
-        message: `Overlap Prevention Guard (F1-029): You already have a recorded segment overlapping ${startTime}–${endTime} on ${workDate}.`,
+        message: `Time overlap detected: you already have a logged session overlapping ${startTime}–${endTime} on ${workDate}. Adjust the start/end time to continue.`,
       }
     }
 
-    const netClaimedMinutes = Math.max(0, durationMinutes - breakMinutes)
-    const task = tasks.find((t) => t.id === timer.taskId) ?? tasks[0]
+    const task = tasks.find((t) => t.id === timer.taskId) ?? tasks.find((t) => !t.isArchived) ?? tasks[0]
     if (!task) {
       return {
         ok: false,
@@ -3194,17 +3321,38 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
     manualReason: string
     developerNote: string
   }): { ok: boolean; message: string } {
+    if (activeUser.consentedPolicyVersion !== activeTenant.policyVersion) {
+      return {
+        ok: false,
+        message: `Please acknowledge tracking policy ${activeTenant.policyVersion} before submitting manual time.`,
+      }
+    }
+
     if (input.manualReason.trim().length < 10) {
       return {
         ok: false,
-        message: 'Manual Time Entry (F1-028) requires an explicit audit reason (>= 10 characters).',
+        message: 'Please provide an audit reason of at least 10 characters for manual time entries.',
+      }
+    }
+
+    if (!input.startTime || !input.endTime || input.endTime <= input.startTime) {
+      return {
+        ok: false,
+        message: 'End time must be later than start time.',
+      }
+    }
+
+    if (!Number.isFinite(input.durationMinutes) || input.durationMinutes <= 0) {
+      return {
+        ok: false,
+        message: 'Claimed duration must be at least 1 minute.',
       }
     }
 
     if (hasTimeOverlap(input.workDate, input.startTime, input.endTime)) {
       return {
         ok: false,
-        message: `Overlap Prevention Guard (F1-029): Manual entry (${input.startTime}–${input.endTime}) overlaps an existing segment on ${input.workDate}.`,
+        message: `Time overlap detected: manual entry (${input.startTime}–${input.endTime}) overlaps an existing session on ${input.workDate}.`,
       }
     }
 
@@ -3280,30 +3428,44 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  function submitTimesheetPeriod(projectId: string): { ok: boolean; message: string } {
+  function submitTimesheetPeriod(
+    projectId?: string,
+    options?: { lineIds?: string[]; ownOnly?: boolean }
+  ): { ok: boolean; message: string } {
+    const lineIdFilter = options?.lineIds ? new Set(options.lineIds) : null
+    const enforceOwnOnly =
+      options?.ownOnly ??
+      !(
+        activeUser.role === 'super_admin' ||
+        activeUser.role === 'tenant_owner' ||
+        hasPermission('timesheet:approve')
+      )
+
     const draftLines = timesheetLines.filter(
       (l) =>
         l.tenantId === activeTenant.id &&
-        l.projectId === projectId &&
+        (!projectId || projectId === 'all' || l.projectId === projectId) &&
+        (!enforceOwnOnly || l.developerId === activeUser.id) &&
+        (!lineIdFilter || lineIdFilter.has(l.id)) &&
         (l.timesheetStatus === 'draft' || !l.timesheetStatus)
     )
     if (draftLines.length === 0) {
-      return { ok: false, message: 'No draft lines awaiting submission for this project.' }
+      return {
+        ok: false,
+        message: 'No draft entries awaiting submission in the current selection.',
+      }
     }
 
+    const submitIds = new Set(draftLines.map((d) => d.id))
     setTimesheetLines((prev) =>
       prev.map((l) =>
-        l.tenantId === activeTenant.id &&
-          l.projectId === projectId &&
-          (l.timesheetStatus === 'draft' || !l.timesheetStatus)
-          ? { ...l, timesheetStatus: 'submitted' }
-          : l
+        submitIds.has(l.id) ? { ...l, timesheetStatus: 'submitted' } : l
       )
     )
     appendAudit(
       'TIMESHEET_SUBMITTED',
-      `projects:${projectId}`,
-      `Submitted ${draftLines.length} timesheet segment(s) for manager review (F1-040)`
+      projectId && projectId !== 'all' ? `projects:${projectId}` : `tenants:${activeTenant.id}`,
+      `Submitted ${draftLines.length} timesheet segment(s) for manager review`
     )
 
     const manager = tenantMembers.find((m) => m.role === 'project_manager')
@@ -3322,7 +3484,7 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
 
     return {
       ok: true,
-      message: `Submitted ${draftLines.length} timesheet line(s) to Project Manager inbox.`,
+      message: `Submitted ${draftLines.length} draft entry${draftLines.length === 1 ? '' : 's'} for review.`,
     }
   }
 
@@ -3405,7 +3567,7 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
       return {
         ok: false,
         message:
-          'Approval Locking Guard (F1-047): Closed billing period lines are immutable. Issue a credit/adjustment entry instead.',
+          'This entry is locked for a closed billing period and cannot be edited. Issue a credit or adjustment entry instead.',
       }
     }
 
@@ -3474,9 +3636,13 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
     return { ok: true, message: `Decision (${decision}) recorded with audit trail.` }
   }
 
-  function approveUncontestedTimesheetLines(projectId?: string) {
+  function approveUncontestedTimesheetLines(projectId?: string, lineIds?: string[]) {
+    const lineIdFilter = lineIds ? new Set(lineIds) : null
     const tenantLines = timesheetLines.filter(
-      (l) => l.tenantId === activeTenant.id && (!projectId || l.projectId === projectId)
+      (l) =>
+        l.tenantId === activeTenant.id &&
+        (!projectId || projectId === 'all' || l.projectId === projectId) &&
+        (!lineIdFilter || lineIdFilter.has(l.id))
     )
     const uncontested = tenantLines.filter(
       (l) =>
@@ -3494,11 +3660,12 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
         ok: false,
         approvedCount: 0,
         heldCount: contested.length,
-        message: 'No uncontested lines awaiting partial approval.',
+        message: 'No uncontested entries awaiting approval in the current selection.',
       }
     }
 
     const uncontestedIds = new Set(uncontested.map((l) => l.id))
+    const scopedAllIds = new Set(tenantLines.map((l) => l.id))
     const nextTimesheetStatus = contested.length > 0 ? 'partially_approved' : 'approved'
 
     setTimesheetLines((prev) =>
@@ -3510,10 +3677,14 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
             approvedBillableMinutes: rounded,
             evidenceStatus: 'approved',
             timesheetStatus: nextTimesheetStatus,
-            managerComment: `Partial approval by ${activeUser.name}: uncontested period approved while ${contested.length} contested line(s) remain held (F3-034).`,
+            managerComment: `Approved by ${activeUser.name}: uncontested entry approved${
+              contested.length > 0
+                ? ` (${contested.length} contested entry${contested.length === 1 ? '' : 's'} held for review)`
+                : ''
+            }.`,
           }
         }
-        if (l.tenantId === activeTenant.id && (!projectId || l.projectId === projectId)) {
+        if (scopedAllIds.has(l.id)) {
           return { ...l, timesheetStatus: nextTimesheetStatus }
         }
         return l
@@ -3522,8 +3693,8 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
 
     appendAudit(
       'PARTIAL_APPROVAL_EXECUTED',
-      `timesheets:${projectId ?? activeTenant.id}`,
-      `Approved ${uncontested.length} uncontested line(s); held ${contested.length} contested/disputed line(s) (F3-034).`
+      `timesheets:${projectId && projectId !== 'all' ? projectId : activeTenant.id}`,
+      `Approved ${uncontested.length} uncontested line(s); held ${contested.length} contested/disputed line(s)`
     )
 
     if (prismaStatus.connected && uncontested[0]?.timesheetId) {
@@ -3532,7 +3703,7 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
         timesheetId: uncontested[0].timesheetId,
         reviewerUserId: activeUser.id,
         uncontestedLineIds: Array.from(uncontestedIds),
-        reason: 'Partial approval: uncontested hours approved while disputed lines remain open (F3-034).',
+        reason: 'Partial approval: uncontested hours approved while disputed entries remain open.',
       })
     }
 
@@ -3540,7 +3711,462 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
       ok: true,
       approvedCount: uncontested.length,
       heldCount: contested.length,
-      message: `Partially approved ${uncontested.length} uncontested line(s); ${contested.length} contested line(s) preserved for dispute resolution.`,
+      message: `Approved ${uncontested.length} uncontested entry${uncontested.length === 1 ? '' : 's'}${
+        contested.length > 0
+          ? `; ${contested.length} contested entry${contested.length === 1 ? '' : 's'} held for resolution.`
+          : '.'
+      }`,
+    }
+  }
+
+  function parseHmMinutesLocal(hm: string): number | null {
+    const match = hm.match(/^(\d{2}):(\d{2})$/)
+    if (!match) return null
+    const h = Number(match[1])
+    const m = Number(match[2])
+    if (h < 0 || h > 23 || m < 0 || m > 59) return null
+    return h * 60 + m
+  }
+
+  function requestSubRangeClarification(
+    lineId: string,
+    input: {
+      startTime: string
+      endTime: string
+      question: string
+      approveRestNow?: boolean
+    }
+  ): { ok: boolean; message: string } {
+    const target = timesheetLines.find((l) => l.id === lineId)
+    if (!target) return { ok: false, message: 'Timesheet entry not found.' }
+    if (target.isLocked) {
+      return { ok: false, message: 'Locked billing entries cannot be modified.' }
+    }
+    const q = input.question.trim()
+    if (q.length < 5) {
+      return { ok: false, message: 'Please enter a clarification question (at least 5 characters).' }
+    }
+
+    const lineStart = parseHmMinutesLocal(target.startTime)
+    const lineEnd = parseHmMinutesLocal(target.endTime)
+    const sliceStart = parseHmMinutesLocal(input.startTime)
+    const sliceEnd = parseHmMinutesLocal(input.endTime)
+    if (
+      lineStart === null ||
+      lineEnd === null ||
+      sliceStart === null ||
+      sliceEnd === null ||
+      sliceEnd <= sliceStart ||
+      sliceStart < lineStart ||
+      sliceEnd > lineEnd
+    ) {
+      return {
+        ok: false,
+        message: `Selected range must fall within ${target.startTime}–${target.endTime} with end after start.`,
+      }
+    }
+
+    const sliceMins = Math.min(target.claimedMinutes, sliceEnd - sliceStart)
+    const approveRest = Boolean(input.approveRestNow)
+    const existingRanges = target.clarificationRanges ?? []
+    const heldAlready = existingRanges
+      .filter((r) => r.status !== 'resolved')
+      .reduce((sum, r) => sum + r.durationMinutes, 0)
+    const totalHeld = Math.min(target.claimedMinutes, heldAlready + sliceMins)
+    const nextApproved = approveRest
+      ? applyTimeRounding(
+          Math.max(0, target.claimedMinutes - totalHeld),
+          activeTenant.roundingRule
+        )
+      : target.approvedBillableMinutes
+
+    const newRange: SubRangeClarification = {
+      id: `clar-${Date.now()}`,
+      startTime: input.startTime,
+      endTime: input.endTime,
+      durationMinutes: sliceMins,
+      question: q,
+      requestedBy: activeUser.name,
+      requestedByRole: activeUser.role,
+      requestedAt: new Date().toLocaleTimeString(),
+      approvedOtherTimeNow: approveRest,
+      status: 'open',
+    }
+
+    setTimesheetLines((prev) =>
+      prev.map((line) =>
+        line.id === lineId
+          ? {
+              ...line,
+              evidenceStatus: 'needs_clarification',
+              timesheetStatus: approveRest ? 'partially_approved' : line.timesheetStatus,
+              approvedBillableMinutes: nextApproved,
+              managerComment: `Clarify ${input.startTime}–${input.endTime} (${sliceMins}m) by ${activeUser.name}: ${q}`,
+              clarificationRanges: [...(line.clarificationRanges ?? []), newRange],
+              disputeMessages: [
+                ...line.disputeMessages,
+                {
+                  author: activeUser.name,
+                  role: activeUser.role,
+                  text: `[CLARIFY ${input.startTime}–${input.endTime} · ${sliceMins}m] ${q}${
+                    approveRest ? ` (Approved remaining ${nextApproved}m)` : ''
+                  }`,
+                  timestamp: new Date().toLocaleTimeString(),
+                },
+              ],
+            }
+          : line
+      )
+    )
+
+    appendAudit(
+      'SUBRANGE_CLARIFICATION_REQUESTED',
+      `timesheet_lines:${lineId}`,
+      `Requested clarification for ${input.startTime}–${input.endTime} (${sliceMins}m): ${q}`
+    )
+
+    pushNotification(
+      target.developerId,
+      'clarification_requested',
+      `${target.taskCode}: Clarify ${input.startTime}–${input.endTime} (${sliceMins}m)`,
+      q
+    )
+
+    return {
+      ok: true,
+      message: approveRest
+        ? `Clarification requested for ${input.startTime}–${input.endTime} (${sliceMins}m). Remaining ${nextApproved}m approved.`
+        : `Clarification requested for ${input.startTime}–${input.endTime} (${sliceMins}m).`,
+    }
+  }
+
+  function respondToSubRangeClarification(
+    lineId: string,
+    rangeId: string,
+    response: string
+  ): { ok: boolean; message: string } {
+    const clean = response.trim()
+    if (clean.length < 5) {
+      return { ok: false, message: 'Please provide an explanation (at least 5 characters).' }
+    }
+    const target = timesheetLines.find((l) => l.id === lineId)
+    if (!target) return { ok: false, message: 'Timesheet entry not found.' }
+    const range = (target.clarificationRanges ?? []).find((r) => r.id === rangeId)
+    if (!range) return { ok: false, message: 'Clarification slice not found.' }
+
+    const updatedRanges: SubRangeClarification[] = (target.clarificationRanges ?? []).map((r) =>
+      r.id === rangeId
+        ? {
+            ...r,
+            status: 'answered',
+            response: clean,
+            respondedBy: activeUser.name,
+            respondedAt: new Date().toLocaleTimeString(),
+          }
+        : r
+    )
+    const anyStillOpen = updatedRanges.some((r) => r.status === 'open')
+
+    setTimesheetLines((prev) =>
+      prev.map((line) =>
+        line.id === lineId
+          ? {
+              ...line,
+              evidenceStatus: anyStillOpen ? 'needs_clarification' : 'context_added',
+              supportedMinutes: Math.min(
+                line.claimedMinutes,
+                Math.max(line.supportedMinutes, line.approvedBillableMinutes + range.durationMinutes)
+              ),
+              clarificationRanges: updatedRanges,
+              disputeMessages: [
+                ...line.disputeMessages,
+                {
+                  author: activeUser.name,
+                  role: activeUser.role,
+                  text: `[REPLY ${range.startTime}–${range.endTime}] ${clean}`,
+                  timestamp: new Date().toLocaleTimeString(),
+                },
+              ],
+            }
+          : line
+      )
+    )
+
+    appendAudit(
+      'SUBRANGE_CLARIFICATION_REPLIED',
+      `timesheet_lines:${lineId}`,
+      `Replied to ${range.startTime}–${range.endTime}: ${clean}`
+    )
+
+    const manager = tenantMembers.find((m) => m.role === 'project_manager')
+    if (manager) {
+      pushNotification(
+        manager.id,
+        'clarification_replied',
+        `${target.taskCode}: Reply for ${range.startTime}–${range.endTime}`,
+        clean
+      )
+    }
+
+    return {
+      ok: true,
+      message: `Explanation sent for ${range.startTime}–${range.endTime}.`,
+    }
+  }
+
+  function resolveSubRangeClarification(
+    lineId: string,
+    rangeId: string,
+    outcome: 'approved_slice' | 'excluded_slice',
+    resolutionNote?: string
+  ): { ok: boolean; message: string } {
+    const target = timesheetLines.find((l) => l.id === lineId)
+    if (!target) return { ok: false, message: 'Timesheet entry not found.' }
+    if (target.isLocked) {
+      return { ok: false, message: 'Locked billing entries cannot be modified.' }
+    }
+    const range = (target.clarificationRanges ?? []).find((r) => r.id === rangeId)
+    if (!range) return { ok: false, message: 'Clarification slice not found.' }
+
+    const updatedRanges: SubRangeClarification[] = (target.clarificationRanges ?? []).map((r) =>
+      r.id === rangeId
+        ? {
+            ...r,
+            status: 'resolved',
+            resolutionOutcome: outcome,
+            resolutionNote: resolutionNote?.trim() || undefined,
+            resolvedBy: activeUser.name,
+            resolvedAt: new Date().toLocaleTimeString(),
+          }
+        : r
+    )
+
+    const remainingUnresolvedMins = updatedRanges
+      .filter((r) => r.status !== 'resolved')
+      .reduce((sum, r) => sum + r.durationMinutes, 0)
+    const excludedResolvedMins = updatedRanges
+      .filter((r) => r.status === 'resolved' && r.resolutionOutcome === 'excluded_slice')
+      .reduce((sum, r) => sum + r.durationMinutes, 0)
+
+    const nextApprovedRaw = Math.max(
+      0,
+      target.claimedMinutes - remainingUnresolvedMins - excludedResolvedMins
+    )
+    const nextApproved = applyTimeRounding(nextApprovedRaw, activeTenant.roundingRule)
+    const allResolved = updatedRanges.every((r) => r.status === 'resolved')
+
+    setTimesheetLines((prev) =>
+      prev.map((line) =>
+        line.id === lineId
+          ? {
+              ...line,
+              approvedBillableMinutes: nextApproved,
+              evidenceStatus: allResolved ? 'approved' : line.evidenceStatus,
+              timesheetStatus: allResolved ? 'approved' : 'partially_approved',
+              managerComment: `${
+                outcome === 'approved_slice' ? 'Approved' : 'Excluded'
+              } ${range.startTime}–${range.endTime} (${range.durationMinutes}m) by ${activeUser.name}${
+                resolutionNote?.trim() ? `: ${resolutionNote.trim()}` : ''
+              }`,
+              clarificationRanges: updatedRanges,
+              disputeMessages: [
+                ...line.disputeMessages,
+                {
+                  author: activeUser.name,
+                  role: activeUser.role,
+                  text: `[${
+                    outcome === 'approved_slice' ? 'APPROVED SLICE' : 'EXCLUDED SLICE'
+                  } ${range.startTime}–${range.endTime} · ${range.durationMinutes}m]${
+                    resolutionNote?.trim() ? ` ${resolutionNote.trim()}` : ''
+                  }`,
+                  timestamp: new Date().toLocaleTimeString(),
+                },
+              ],
+            }
+          : line
+      )
+    )
+
+    appendAudit(
+      'SUBRANGE_CLARIFICATION_RESOLVED',
+      `timesheet_lines:${lineId}`,
+      `${outcome === 'approved_slice' ? 'Approved' : 'Excluded'} ${range.startTime}–${range.endTime} (${range.durationMinutes}m)`
+    )
+
+    return {
+      ok: true,
+      message:
+        outcome === 'approved_slice'
+          ? `Approved ${range.startTime}–${range.endTime} (+${range.durationMinutes}m). Total approved: ${nextApproved}m.`
+          : `Excluded ${range.startTime}–${range.endTime} (${range.durationMinutes}m). Total approved: ${nextApproved}m.`,
+    }
+  }
+
+  function updateDraftTimesheetLine(
+    lineId: string,
+    patch: { taskId?: string; workMode?: WorkMode; developerNote?: string }
+  ): { ok: boolean; message: string } {
+    const target = timesheetLines.find((l) => l.id === lineId)
+    if (!target) return { ok: false, message: 'Timesheet entry not found.' }
+    if (target.isLocked || (target.timesheetStatus && target.timesheetStatus !== 'draft')) {
+      return { ok: false, message: 'Only unlocked draft entries can be edited directly.' }
+    }
+    const nextTask = patch.taskId ? tasks.find((t) => t.id === patch.taskId) : null
+    if (patch.taskId && !nextTask) {
+      return { ok: false, message: 'Selected task not found.' }
+    }
+
+    setTimesheetLines((prev) =>
+      prev.map((line) =>
+        line.id === lineId
+          ? {
+              ...line,
+              ...(nextTask
+                ? {
+                    projectId: nextTask.projectId,
+                    taskId: nextTask.id,
+                    taskCode: nextTask.code,
+                    taskTitle: nextTask.title,
+                  }
+                : {}),
+              ...(patch.workMode ? { workMode: patch.workMode } : {}),
+              ...(patch.developerNote !== undefined
+                ? { developerNote: patch.developerNote.trim() }
+                : {}),
+            }
+          : line
+      )
+    )
+
+    appendAudit('DRAFT_TIMESHEET_UPDATED', `timesheet_lines:${lineId}`, 'Updated draft timesheet details')
+    return { ok: true, message: 'Draft entry updated.' }
+  }
+
+  function splitDraftTimesheetLine(
+    lineId: string,
+    input: {
+      splitTime: string
+      secondTaskId: string
+      secondWorkMode?: WorkMode
+      secondNote?: string
+    }
+  ): { ok: boolean; message: string } {
+    const target = timesheetLines.find((l) => l.id === lineId)
+    if (!target) return { ok: false, message: 'Timesheet entry not found.' }
+    if (target.isLocked || (target.timesheetStatus && target.timesheetStatus !== 'draft')) {
+      return { ok: false, message: 'Only unlocked draft entries can be split.' }
+    }
+    const startMins = parseHmMinutesLocal(target.startTime)
+    const endMins = parseHmMinutesLocal(target.endTime)
+    const splitMins = parseHmMinutesLocal(input.splitTime)
+    if (
+      startMins === null ||
+      endMins === null ||
+      splitMins === null ||
+      splitMins <= startMins ||
+      splitMins >= endMins
+    ) {
+      return {
+        ok: false,
+        message: `Split time must be strictly between ${target.startTime} and ${target.endTime}.`,
+      }
+    }
+
+    const secondTask = tasks.find((t) => t.id === input.secondTaskId)
+    if (!secondTask) return { ok: false, message: 'Please choose a valid task for the second half.' }
+
+    const totalWall = Math.max(1, endMins - startMins)
+    const ratioFirst = (splitMins - startMins) / totalWall
+    const firstClaimed = Math.max(1, Math.round(target.claimedMinutes * ratioFirst))
+    const secondClaimed = Math.max(1, target.claimedMinutes - firstClaimed)
+    const firstElapsed = Math.max(firstClaimed, Math.round(target.elapsedMinutes * ratioFirst))
+    const secondElapsed = Math.max(secondClaimed, target.elapsedMinutes - firstElapsed)
+    const firstObserved = Math.round(target.observedMinutes * ratioFirst)
+    const secondObserved = Math.max(0, target.observedMinutes - firstObserved)
+    const firstSupported = Math.round(target.supportedMinutes * ratioFirst)
+    const secondSupported = Math.max(0, target.supportedMinutes - firstSupported)
+
+    const secondLine: TimesheetLineItem = {
+      ...target,
+      id: `tsl-split-${Date.now()}`,
+      projectId: secondTask.projectId,
+      taskId: secondTask.id,
+      taskCode: secondTask.code,
+      taskTitle: secondTask.title,
+      startTime: input.splitTime,
+      endTime: target.endTime,
+      workMode: input.secondWorkMode ?? target.workMode,
+      elapsedMinutes: secondElapsed,
+      claimedMinutes: secondClaimed,
+      observedMinutes: secondObserved,
+      supportedMinutes: secondSupported,
+      approvedBillableMinutes: 0,
+      developerNote:
+        input.secondNote?.trim() ||
+        `Split from ${target.taskCode} (${target.startTime}–${target.endTime})`,
+      disputeMessages: [],
+      clarificationRanges: [],
+    }
+
+    setTimesheetLines((prev) =>
+      prev.flatMap((line) =>
+        line.id === lineId
+          ? [
+              {
+                ...line,
+                endTime: input.splitTime,
+                elapsedMinutes: firstElapsed,
+                claimedMinutes: firstClaimed,
+                observedMinutes: firstObserved,
+                supportedMinutes: firstSupported,
+              },
+              secondLine,
+            ]
+          : [line]
+      )
+    )
+
+    appendAudit(
+      'DRAFT_TIMESHEET_SPLIT',
+      `timesheet_lines:${lineId}`,
+      `Split ${target.startTime}–${target.endTime} at ${input.splitTime} into ${target.taskCode} (${firstClaimed}m) and ${secondTask.code} (${secondClaimed}m)`
+    )
+
+    return {
+      ok: true,
+      message: `Split into ${target.taskCode} (${target.startTime}–${input.splitTime}) and ${secondTask.code} (${input.splitTime}–${target.endTime}).`,
+    }
+  }
+
+  function lockSelectedTimesheetLines(lineIds: string[]): { ok: boolean; message: string } {
+    const idSet = new Set(lineIds)
+    const eligible = timesheetLines.filter(
+      (l) =>
+        l.tenantId === activeTenant.id &&
+        idSet.has(l.id) &&
+        !l.isLocked &&
+        l.evidenceStatus === 'approved'
+    )
+    if (eligible.length === 0) {
+      return {
+        ok: false,
+        message: 'No unlocked approved entries selected to lock.',
+      }
+    }
+    const eligibleIds = new Set(eligible.map((l) => l.id))
+    setTimesheetLines((prev) =>
+      prev.map((l) =>
+        eligibleIds.has(l.id) ? { ...l, isLocked: true, timesheetStatus: 'locked' } : l
+      )
+    )
+    appendAudit(
+      'TIMESHEET_LINES_LOCKED',
+      `tenants:${activeTenant.id}`,
+      `Locked ${eligible.length} approved timesheet entry(s) for billing close`
+    )
+    return {
+      ok: true,
+      message: `Locked ${eligible.length} approved entry${eligible.length === 1 ? '' : 's'} for billing.`,
     }
   }
 
@@ -4254,6 +4880,7 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
         updateTaskStatus,
         assignTaskMembers,
         addTaskAttachment,
+        removeTaskAttachment,
         addTaskNote,
         deleteTaskNote,
         contractPolicy,
@@ -4261,6 +4888,7 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
         addContractRateVersion,
         timer,
         setTimerTaskAndMode,
+        setTimerSessionNote,
         transitionTimer,
         toggleOfflineMode,
         resetTimerClock,
@@ -4272,6 +4900,12 @@ export function Phase1StoreProvider({ children }: { children: ReactNode }) {
         openDisputeOnLine,
         reviewTimesheetLine,
         approveUncontestedTimesheetLines,
+        requestSubRangeClarification,
+        respondToSubRangeClarification,
+        resolveSubRangeClarification,
+        updateDraftTimesheetLine,
+        splitDraftTimesheetLine,
+        lockSelectedTimesheetLines,
         resolveDisputeLineAdjust,
         invoices: invoices.filter((i) => i.tenantId === activeTenant.id),
         generateInvoiceFromApproved,

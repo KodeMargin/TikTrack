@@ -1,4 +1,5 @@
-import { Fragment, useMemo, useState } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import { toast } from '@/lib/notify'
 import type {
   SprintRecord,
   TaskRecord,
@@ -7,10 +8,12 @@ import type {
 import type { WorkMode } from '@/types/domain.types'
 import {
   BOARD_COLUMNS,
+  compareTaskCodes,
   formatDuration,
   formatShortDate,
   isTaskOverdue,
   PRIORITY_OPTIONS,
+  STATUS_ORDER,
   type ProjectPermissions,
   type TaskPriority,
   type TaskStatus,
@@ -18,6 +21,7 @@ import {
 } from '../types'
 import { IssueTypeBadge, MemberAvatar } from '../components/StatusPriorityBadges'
 import { Select } from '@/components/Select'
+import { ConfirmDialog } from '../components/AccessibleModal'
 
 type SortField = 'code' | 'title' | 'priority' | 'status' | 'dueDate' | 'logged'
 
@@ -34,9 +38,12 @@ export function IssueListView({
   activeMembers,
   taskTimeStats,
   permissions,
+  activeTimerTaskId,
+  isTimerRunning = false,
   onSelectTask,
   onUpdateTask,
   onDeleteTask,
+  onBulkDeleteTasks,
   onApproveTask,
   onLaunchTimer,
 }: {
@@ -45,9 +52,12 @@ export function IssueListView({
   activeMembers: WorkspaceMember[]
   taskTimeStats: TaskTimeStatsMap
   permissions: ProjectPermissions
+  activeTimerTaskId?: string | null
+  isTimerRunning?: boolean
   onSelectTask: (taskId: string) => void
   onUpdateTask: (taskId: string, patch: Partial<Omit<TaskRecord, 'id' | 'tenantId'>>) => void
   onDeleteTask: (taskId: string) => Promise<boolean> | boolean | void
+  onBulkDeleteTasks: (taskIds: string[]) => Promise<void>
   onApproveTask: (task: TaskRecord) => void
   onLaunchTimer: (projectId: string, taskId: string, mode: WorkMode) => void
 }) {
@@ -55,13 +65,43 @@ export function IssueListView({
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc')
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [expandedParents, setExpandedParents] = useState<Record<string, boolean>>({})
+  const [pendingDeleteTask, setPendingDeleteTask] = useState<TaskRecord | null>(null)
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false)
+  const [bulkDeleting, setBulkDeleting] = useState(false)
+
+  const selectAllRef = useRef<HTMLInputElement>(null)
 
   const sprintById = useMemo(
     () => new Map(sprints.map((s) => [s.id, s])),
     [sprints]
   )
 
+  const taskById = useMemo(
+    () => new Map(tasks.map((t) => [t.id, t])),
+    [tasks]
+  )
+
   const taskIdsSet = useMemo(() => new Set(tasks.map((t) => t.id)), [tasks])
+
+  const compareTasks = useMemo(() => {
+    return (a: TaskRecord, b: TaskRecord) => {
+      let cmp = 0
+      if (sortField === 'code') cmp = compareTaskCodes(a.code, b.code)
+      else if (sortField === 'title') cmp = a.title.localeCompare(b.title)
+      else if (sortField === 'priority')
+        cmp = PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]
+      else if (sortField === 'status')
+        cmp = (STATUS_ORDER[a.status] ?? 99) - (STATUS_ORDER[b.status] ?? 99)
+      else if (sortField === 'dueDate')
+        cmp = (a.dueDate || '9999-99-99').localeCompare(b.dueDate || '9999-99-99')
+      else if (sortField === 'logged') {
+        const la = taskTimeStats.get(a.id)?.loggedMinutes ?? 0
+        const lb = taskTimeStats.get(b.id)?.loggedMinutes ?? 0
+        cmp = la - lb
+      }
+      return sortDir === 'asc' ? cmp : -cmp
+    }
+  }, [sortField, sortDir, taskTimeStats])
 
   const childrenByParent = useMemo(() => {
     const map = new Map<string, TaskRecord[]>()
@@ -72,31 +112,51 @@ export function IssueListView({
         map.set(t.parentTaskId, list)
       }
     }
+    for (const [k, list] of map.entries()) {
+      map.set(k, [...list].sort(compareTasks))
+    }
     return map
-  }, [tasks, taskIdsSet])
+  }, [tasks, taskIdsSet, compareTasks])
 
   const topLevelTasks = useMemo(() => {
     const roots = tasks.filter(
       (t) => !t.parentTaskId || !taskIdsSet.has(t.parentTaskId)
     )
-    const sorted = [...roots].sort((a, b) => {
-      let cmp = 0
-      if (sortField === 'code') cmp = a.code.localeCompare(b.code)
-      else if (sortField === 'title') cmp = a.title.localeCompare(b.title)
-      else if (sortField === 'priority')
-        cmp = PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]
-      else if (sortField === 'status') cmp = a.status.localeCompare(b.status)
-      else if (sortField === 'dueDate')
-        cmp = (a.dueDate || '9999-99-99').localeCompare(b.dueDate || '9999-99-99')
-      else if (sortField === 'logged') {
-        const la = taskTimeStats.get(a.id)?.loggedMinutes ?? 0
-        const lb = taskTimeStats.get(b.id)?.loggedMinutes ?? 0
-        cmp = la - lb
+    return [...roots].sort(compareTasks)
+  }, [tasks, taskIdsSet, compareTasks])
+
+  // Track only currently visible rows so Select All never silently grabs collapsed subtasks
+  const visibleTaskIds = useMemo(() => {
+    const ids: string[] = []
+    for (const root of topLevelTasks) {
+      ids.push(root.id)
+      const isExpanded = expandedParents[root.id] ?? true
+      if (isExpanded) {
+        const children = childrenByParent.get(root.id) ?? []
+        for (const c of children) ids.push(c.id)
       }
-      return sortDir === 'asc' ? cmp : -cmp
+    }
+    return ids
+  }, [topLevelTasks, expandedParents, childrenByParent])
+
+  const activeSelectedIds = useMemo(() => {
+    const next = new Set<string>()
+    selectedIds.forEach((id) => {
+      if (taskIdsSet.has(id)) next.add(id)
     })
-    return sorted
-  }, [tasks, taskIdsSet, sortField, sortDir, taskTimeStats])
+    return next
+  }, [selectedIds, taskIdsSet])
+
+  const allVisibleSelected =
+    visibleTaskIds.length > 0 && visibleTaskIds.every((id) => activeSelectedIds.has(id))
+  const someVisibleSelected =
+    visibleTaskIds.some((id) => activeSelectedIds.has(id)) && !allVisibleSelected
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someVisibleSelected
+    }
+  }, [someVisibleSelected])
 
   function toggleSort(field: SortField) {
     if (sortField === field) {
@@ -117,23 +177,59 @@ export function IssueListView({
   }
 
   function toggleSelectAll() {
-    if (selectedIds.size === tasks.length) {
+    if (allVisibleSelected) {
       setSelectedIds(new Set())
     } else {
-      setSelectedIds(new Set(tasks.map((t) => t.id)))
+      setSelectedIds(new Set(visibleTaskIds))
     }
   }
 
-  function applyBulkPatch(patch: Partial<Omit<TaskRecord, 'id' | 'tenantId'>>) {
-    selectedIds.forEach((id) => onUpdateTask(id, patch))
+  function applyBulkPatch(
+    patch: Partial<Omit<TaskRecord, 'id' | 'tenantId'>>,
+    summaryLabel: string
+  ) {
+    const ids = Array.from(activeSelectedIds)
+    if (ids.length === 0) return
+
+    // Capture previous values for one-click Undo
+    const snapshots = ids
+      .map((id) => {
+        const t = taskById.get(id)
+        if (!t) return null
+        const prevPatch: Partial<Omit<TaskRecord, 'id' | 'tenantId'>> = {}
+        if ('status' in patch) prevPatch.status = t.status
+        if ('priority' in patch) prevPatch.priority = t.priority
+        if ('sprintId' in patch) prevPatch.sprintId = t.sprintId
+        return { id, prevPatch }
+      })
+      .filter((s): s is { id: string; prevPatch: Partial<Omit<TaskRecord, 'id' | 'tenantId'>> } => Boolean(s))
+
+    ids.forEach((id) => onUpdateTask(id, patch))
     setSelectedIds(new Set())
+
+    toast.success(`Updated ${ids.length} issue(s): ${summaryLabel}`, {
+      duration: 5000,
+      action: {
+        label: 'Undo',
+        onClick: () => {
+          snapshots.forEach(({ id, prevPatch }) => onUpdateTask(id, prevPatch))
+          toast.info(`Reverted ${snapshots.length} issue(s).`)
+        },
+      },
+    })
   }
 
-  async function handleBulkDelete() {
-    if (!window.confirm(`Delete ${selectedIds.size} selected issue(s)?`)) return
-    const ids = Array.from(selectedIds)
-    await Promise.all(ids.map((id) => onDeleteTask(id)))
-    setSelectedIds(new Set())
+  async function executeBulkDelete() {
+    const ids = Array.from(activeSelectedIds)
+    if (ids.length === 0) return
+    setBulkDeleting(true)
+    setConfirmBulkDelete(false)
+    try {
+      await onBulkDeleteTasks(ids)
+      setSelectedIds(new Set())
+    } finally {
+      setBulkDeleting(false)
+    }
   }
 
   function renderRow(task: TaskRecord, isChild = false) {
@@ -151,23 +247,30 @@ export function IssueListView({
       task.assignedMemberIds.includes(m.id)
     )
     const sprint = task.sprintId ? sprintById.get(task.sprintId) : null
+    const isTimerActive = isTimerRunning && activeTimerTaskId === task.id
 
     return (
       <Fragment key={task.id}>
         <tr
-          onClick={() => onSelectTask(task.id)}
-          className={`cursor-pointer ${selectedIds.has(task.id)
+          onClick={(e) => {
+            if ((e.target as HTMLElement).closest('button, input, [data-dp-select-trigger="true"]')) {
+              return
+            }
+            onSelectTask(task.id)
+          }}
+          className={`cursor-pointer ${
+            activeSelectedIds.has(task.id)
               ? 'bg-[#6d25da]/[0.06] dark:bg-[#6d25da]/[0.14]'
               : ''
-            }`}
+          }`}
         >
-          <td className="py-3 pl-4 pr-2 w-9" onClick={(e) => e.stopPropagation()}>
+          <td className="py-3 pl-4 pr-2 w-10" onClick={(e) => e.stopPropagation()}>
             <input
               type="checkbox"
               aria-label={`Select ${task.code}`}
-              checked={selectedIds.has(task.id)}
+              checked={activeSelectedIds.has(task.id)}
               onChange={() => toggleSelect(task.id)}
-              className="h-3.5 w-3.5 rounded cursor-pointer"
+              className="h-4 w-4 rounded cursor-pointer"
             />
           </td>
 
@@ -176,6 +279,7 @@ export function IssueListView({
               {!isChild && children.length > 0 ? (
                 <button
                   type="button"
+                  aria-expanded={isExpanded}
                   onClick={(e) => {
                     e.stopPropagation()
                     setExpandedParents((prev) => ({
@@ -183,10 +287,11 @@ export function IssueListView({
                       [task.id]: !isExpanded,
                     }))
                   }}
-                  className="p-0.5 rounded hover:bg-zinc-200/70 dark:hover:bg-white/10 text-zinc-400 cursor-pointer"
-                  aria-label="Toggle subtasks"
+                  className="p-1 rounded hover:bg-zinc-200/70 dark:hover:bg-white/10 text-zinc-400 cursor-pointer"
+                  aria-label={`Toggle subtasks for ${task.code}`}
                 >
                   <svg
+                    aria-hidden="true"
                     className={`w-3.5 h-3.5 transition-transform ${isExpanded ? '' : '-rotate-90'}`}
                     viewBox="0 0 24 24"
                     fill="none"
@@ -199,7 +304,7 @@ export function IssueListView({
                   </svg>
                 </button>
               ) : (
-                <span className="w-4 shrink-0" />
+                <span className="w-5 shrink-0" />
               )}
 
               <IssueTypeBadge
@@ -209,9 +314,13 @@ export function IssueListView({
               <span className="font-mono font-bold text-[#6d25da] dark:text-[#c5a8f0] shrink-0">
                 {task.code}
               </span>
-              <span className="font-semibold text-zinc-900 dark:text-white truncate max-w-[300px]">
+              <button
+                type="button"
+                onClick={() => onSelectTask(task.id)}
+                className="font-semibold text-zinc-900 dark:text-white hover:text-[#6d25da] dark:hover:text-[#d8c4f8] truncate max-w-[300px] text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#6d25da] rounded"
+              >
                 {task.title}
-              </span>
+              </button>
               {children.length > 0 && (
                 <span className="text-[10.5px] font-mono px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-white/[0.07] text-zinc-500 dark:text-zinc-400 shrink-0">
                   {children.filter((c) => c.status === 'done').length}/{children.length}
@@ -309,12 +418,13 @@ export function IssueListView({
             </div>
             <div className="h-1.5 w-full rounded-full bg-zinc-100 dark:bg-white/[0.07] overflow-hidden">
               <div
-                className={`h-full rounded-full ${over
+                className={`h-full rounded-full ${
+                  over
                     ? 'bg-rose-500'
                     : task.status === 'done'
                       ? 'bg-emerald-500'
                       : 'bg-[#6d25da]'
-                  }`}
+                }`}
                 style={{ width: `${pct}%` }}
               />
             </div>
@@ -322,36 +432,52 @@ export function IssueListView({
 
           <td className="py-3 px-4 text-right" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-end gap-1.5">
-              {permissions.canApproveTask &&
-                (task.status === 'review' || task.status === 'active') && (
-                  <button
-                    type="button"
-                    title="Approve Acceptance Criteria"
-                    onClick={() => onApproveTask(task)}
-                    className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[11px] cursor-pointer"
-                  >
-                    ✓
-                  </button>
-                )}
+              {permissions.canApproveTask && task.status === 'review' && (
+                <button
+                  type="button"
+                  aria-label={`Sign off and mark ${task.code} done`}
+                  title="Approve Acceptance Criteria & Mark Done"
+                  onClick={() => onApproveTask(task)}
+                  className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[11px] cursor-pointer"
+                >
+                  ✓ Approve
+                </button>
+              )}
               {permissions.canTrackTimer && (
                 <button
                   type="button"
+                  aria-label={`Start focus timer for ${task.code}`}
                   onClick={() =>
                     onLaunchTimer(task.projectId, task.id, task.defaultWorkMode)
                   }
-                  className="px-2.5 py-1 rounded-lg bg-[#6d25da] hover:bg-[#581eae] text-white font-semibold text-[11px] cursor-pointer"
+                  className={`px-2.5 py-1.5 rounded-lg text-white font-semibold text-[11px] cursor-pointer inline-flex items-center gap-1 ${
+                    isTimerActive
+                      ? 'bg-emerald-600 hover:bg-emerald-500'
+                      : 'bg-[#6d25da] hover:bg-[#581eae]'
+                  }`}
                 >
-                  ▶ Track
+                  {isTimerActive ? (
+                    <>
+                      <span className="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />
+                      <span>Live</span>
+                    </>
+                  ) : (
+                    <>
+                      <svg aria-hidden="true" className="w-3 h-3" viewBox="0 0 24 24" fill="currentColor">
+                        <polygon points="6 4 20 12 6 20 6 4" />
+                      </svg>
+                      <span>Track</span>
+                    </>
+                  )}
                 </button>
               )}
               {permissions.canDeleteTask && (
                 <button
                   type="button"
+                  aria-label={`Delete ${task.code}`}
                   title="Delete issue"
-                  onClick={() => {
-                    if (window.confirm(`Delete ${task.code}?`)) onDeleteTask(task.id)
-                  }}
-                  className="px-2 py-1 rounded-lg bg-zinc-100 dark:bg-white/[0.07] hover:bg-rose-100 dark:hover:bg-rose-950/60 text-zinc-500 hover:text-rose-600 text-[11px] cursor-pointer"
+                  onClick={() => setPendingDeleteTask(task)}
+                  className="h-7 w-7 inline-flex items-center justify-center rounded-lg bg-zinc-100 dark:bg-white/[0.07] hover:bg-rose-100 dark:hover:bg-rose-950/60 text-zinc-500 hover:text-rose-600 text-[11px] cursor-pointer"
                 >
                   ✕
                 </button>
@@ -370,11 +496,11 @@ export function IssueListView({
   return (
     <div className="space-y-3">
       {/* Multi-Select Bulk Action Bar */}
-      {selectedIds.size > 0 && (
+      {activeSelectedIds.size > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[#6d25da] text-white px-4 py-2.5 text-xs shadow-md shadow-[#6d25da]/25">
           <div className="flex items-center gap-2 font-semibold">
             <span className="px-2 py-0.5 rounded-full bg-white/20 font-mono">
-              {selectedIds.size}
+              {activeSelectedIds.size}
             </span>
             <span>issue(s) selected</span>
           </div>
@@ -383,10 +509,12 @@ export function IssueListView({
             {permissions.canChangeTaskStatus && (
               <Select
                 aria-label="Bulk change status"
-                defaultValue=""
+                value=""
                 onChange={(e) => {
-                  if (e.target.value) {
-                    applyBulkPatch({ status: e.target.value as TaskStatus })
+                  const val = e.target.value as TaskStatus
+                  if (val) {
+                    const label = BOARD_COLUMNS.find((c) => c.status === val)?.label ?? val
+                    applyBulkPatch({ status: val }, `Status → ${label}`)
                   }
                 }}
                 className="!py-1 !text-xs !bg-white !text-zinc-900"
@@ -405,10 +533,11 @@ export function IssueListView({
             {permissions.canEditTask && (
               <Select
                 aria-label="Bulk change priority"
-                defaultValue=""
+                value=""
                 onChange={(e) => {
-                  if (e.target.value) {
-                    applyBulkPatch({ priority: e.target.value as TaskPriority })
+                  const val = e.target.value as TaskPriority
+                  if (val) {
+                    applyBulkPatch({ priority: val }, `Priority → ${val}`)
                   }
                 }}
                 className="!py-1 !text-xs !bg-white !text-zinc-900"
@@ -427,11 +556,15 @@ export function IssueListView({
             {permissions.canEditTask && sprints.length > 0 && (
               <Select
                 aria-label="Bulk assign sprint"
-                defaultValue=""
+                value=""
                 onChange={(e) => {
                   const val = e.target.value
-                  if (val === '__backlog__') applyBulkPatch({ sprintId: null })
-                  else if (val) applyBulkPatch({ sprintId: val })
+                  if (val === '__backlog__') {
+                    applyBulkPatch({ sprintId: null }, 'Moved to Backlog')
+                  } else if (val) {
+                    const spName = sprintById.get(val)?.name ?? 'Sprint'
+                    applyBulkPatch({ sprintId: val }, `Moved to ${spName}`)
+                  }
                 }}
                 className="!py-1 !text-xs !bg-white !text-zinc-900"
               >
@@ -452,10 +585,11 @@ export function IssueListView({
             {permissions.canDeleteTask && (
               <button
                 type="button"
-                onClick={handleBulkDelete}
-                className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 font-semibold text-white cursor-pointer"
+                disabled={bulkDeleting}
+                onClick={() => setConfirmBulkDelete(true)}
+                className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-50 font-semibold text-white cursor-pointer"
               >
-                Delete
+                {bulkDeleting ? 'Deleting...' : 'Delete'}
               </button>
             )}
 
@@ -475,24 +609,35 @@ export function IssueListView({
         <table className="w-full text-left text-xs">
           <thead className="bg-zinc-50/90 dark:bg-white/[0.03] text-zinc-500 dark:text-zinc-400 uppercase text-[10.5px] font-bold tracking-wider">
             <tr>
-              <th className="py-3 pl-4 pr-2 w-9">
+              <th className="py-3 pl-4 pr-2 w-10">
                 <input
+                  ref={selectAllRef}
                   type="checkbox"
-                  aria-label="Select all issues"
-                  checked={tasks.length > 0 && selectedIds.size === tasks.length}
+                  aria-label="Select all visible issues"
+                  checked={allVisibleSelected}
                   onChange={toggleSelectAll}
-                  className="h-3.5 w-3.5 rounded cursor-pointer"
+                  className="h-4 w-4 rounded cursor-pointer"
                 />
               </th>
               <th className="py-3 px-3">
-                <button
-                  type="button"
-                  onClick={() => toggleSort('code')}
-                  className="inline-flex items-center gap-1 hover:text-zinc-900 dark:hover:text-white cursor-pointer"
-                >
-                  <span>Issue</span>
-                  {sortField === 'code' && <span>{sortDir === 'asc' ? '↑' : '↓'}</span>}
-                </button>
+                <div className="inline-flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('code')}
+                    className="inline-flex items-center gap-1 hover:text-zinc-900 dark:hover:text-white cursor-pointer"
+                  >
+                    <span>Key</span>
+                    {sortField === 'code' && <span>{sortDir === 'asc' ? '↑' : '↓'}</span>}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('title')}
+                    className="inline-flex items-center gap-1 hover:text-zinc-900 dark:hover:text-white cursor-pointer"
+                  >
+                    <span>Title</span>
+                    {sortField === 'title' && <span>{sortDir === 'asc' ? '↑' : '↓'}</span>}
+                  </button>
+                </div>
               </th>
               <th className="py-3 px-3">
                 <button
@@ -551,6 +696,41 @@ export function IssueListView({
           </tbody>
         </table>
       </div>
+
+      {/* Single Issue Delete Confirmation */}
+      <ConfirmDialog
+        open={Boolean(pendingDeleteTask)}
+        title={pendingDeleteTask ? `Delete ${pendingDeleteTask.code}?` : 'Delete issue?'}
+        description={
+          pendingDeleteTask
+            ? `Are you sure you want to delete "${pendingDeleteTask.title}"? Issues with logged sessions will prompt to archive safely instead.`
+            : ''
+        }
+        confirmLabel="Delete Issue"
+        cancelLabel="Cancel"
+        tone="danger"
+        onConfirm={() => {
+          const target = pendingDeleteTask
+          setPendingDeleteTask(null)
+          if (target) {
+            void onDeleteTask(target.id)
+          }
+        }}
+        onCancel={() => setPendingDeleteTask(null)}
+      />
+
+      {/* Bulk Delete Confirmation */}
+      <ConfirmDialog
+        open={confirmBulkDelete}
+        title={`Delete ${activeSelectedIds.size} selected issue(s)?`}
+        description="Issues without logged sessions will be deleted immediately. Any issues with logged time or timesheets will open a review prompt to archive safely."
+        confirmLabel={`Delete ${activeSelectedIds.size} Issue(s)`}
+        cancelLabel="Cancel"
+        tone="danger"
+        busy={bulkDeleting}
+        onConfirm={() => void executeBulkDelete()}
+        onCancel={() => setConfirmBulkDelete(false)}
+      />
     </div>
   )
 }

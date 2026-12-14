@@ -63,7 +63,19 @@ export function ActiveRulesSummaryBanner() {
       <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#6d25da]/10 dark:bg-[#6d25da]/25 text-[#581eae] dark:text-[#c5a8f0] text-[11px] font-semibold">
-            🛡 Active Review Rules (v{activeRuleSet.versionNumber})
+            <svg
+              aria-hidden="true"
+              className="w-3.5 h-3.5 shrink-0"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={2}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+            </svg>
+            <span>Active Review Rules (v{activeRuleSet.versionNumber})</span>
           </span>
 
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-zinc-600 dark:text-zinc-300">
@@ -96,6 +108,7 @@ export function ActiveRulesSummaryBanner() {
 
         <button
           type="button"
+          aria-expanded={expanded}
           onClick={() => setExpanded((v) => !v)}
           className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#6d25da] dark:text-[#c5a8f0] hover:underline shrink-0 cursor-pointer"
         >

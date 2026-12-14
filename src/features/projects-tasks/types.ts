@@ -66,8 +66,8 @@ export const BOARD_COLUMNS: {
 }[] = [
   {
     status: 'backlog',
-    label: 'Backlog',
-    shortLabel: 'Backlog',
+    label: 'To Do',
+    shortLabel: 'To Do',
     dotClass: 'bg-zinc-400',
     accentTextClass: 'text-zinc-600 dark:text-zinc-300',
   },
@@ -119,6 +119,46 @@ export const PRIORITY_OPTIONS: { value: TaskPriority; label: string; rank: numbe
   { value: 'medium', label: 'Medium', rank: 2 },
   { value: 'low', label: 'Low', rank: 1 },
 ]
+
+export const STATUS_ORDER: Record<TaskStatus, number> = {
+  backlog: 0,
+  active: 1,
+  review: 2,
+  done: 3,
+}
+
+export function compareTaskCodes(a: string, b: string): number {
+  const ma = a.match(/^([A-Za-z0-9]+?)-(\d+)$/)
+  const mb = b.match(/^([A-Za-z0-9]+?)-(\d+)$/)
+  if (ma && mb) {
+    const prefixCmp = ma[1].localeCompare(mb[1], undefined, { sensitivity: 'base' })
+    if (prefixCmp !== 0) return prefixCmp
+    return Number(ma[2]) - Number(mb[2])
+  }
+  return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })
+}
+
+export function parseEstimateInput(raw: string): number | null {
+  const s = raw.trim().toLowerCase()
+  if (!s) return null
+  if (/^\d+(\.\d+)?$/.test(s)) {
+    return Math.round(Number(s))
+  }
+  let total = 0
+  let matched = false
+  const hourMatch = s.match(/(\d+(?:\.\d+)?)\s*h/)
+  if (hourMatch) {
+    total += Number(hourMatch[1]) * 60
+    matched = true
+  }
+  const minMatch = s.match(/(\d+(?:\.\d+)?)\s*m/)
+  if (minMatch) {
+    total += Number(minMatch[1])
+    matched = true
+  }
+  if (!matched) return null
+  return Math.round(total)
+}
 
 export function formatDuration(minutes: number): string {
   const safe = Math.max(0, Math.round(minutes))

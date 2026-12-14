@@ -1,5 +1,4 @@
-import { useEffect, useState } from 'react'
-import { createPortal } from 'react-dom'
+import { useId, useState } from 'react'
 import type {
   AuditLogEntry,
   ProjectRecord,
@@ -16,6 +15,7 @@ import {
   formatShortDate,
   ISSUE_TYPE_OPTIONS,
   isTaskOverdue,
+  parseEstimateInput,
   PRIORITY_OPTIONS,
   WORK_MODE_OPTIONS,
   type ProjectPermissions,
@@ -23,6 +23,7 @@ import {
 } from '../types'
 import { IssueTypeBadge, MemberAvatar, PriorityBadge } from './StatusPriorityBadges'
 import { Select } from '@/components/Select'
+import { AccessibleModal, ConfirmDialog } from './AccessibleModal'
 
 export function IssueDetailModal({
   task,
@@ -34,6 +35,7 @@ export function IssueDetailModal({
   stats,
   auditLogs,
   permissions,
+  isTimerActive = false,
   onClose,
   onSelectTask,
   onUpdateTask,
@@ -41,6 +43,7 @@ export function IssueDetailModal({
   onArchiveTask,
   onAssignMembers,
   onAddAttachment,
+  onRemoveAttachment,
   onAddNote,
   onDeleteNote,
   onCreateSubtask,
@@ -56,6 +59,7 @@ export function IssueDetailModal({
   stats?: TaskTimeStats
   auditLogs: AuditLogEntry[]
   permissions: ProjectPermissions
+  isTimerActive?: boolean
   onClose: () => void
   onSelectTask: (taskId: string) => void
   onUpdateTask: (taskId: string, patch: Partial<Omit<TaskRecord, 'id' | 'tenantId'>>) => void
@@ -63,6 +67,7 @@ export function IssueDetailModal({
   onArchiveTask?: (taskId: string, archived: boolean) => Promise<boolean> | boolean | void
   onAssignMembers: (taskId: string, memberIds: string[]) => void
   onAddAttachment: (taskId: string, urlOrFile: string) => void
+  onRemoveAttachment: (taskId: string, urlOrFile: string) => void
   onAddNote: (taskId: string, content: string) => void
   onDeleteNote: (taskId: string, noteId: string) => void
   onCreateSubtask: (parentTask: TaskRecord, title: string) => void
@@ -79,6 +84,10 @@ export function IssueDetailModal({
   const [editingCriteria, setEditingCriteria] = useState(false)
   const [criteriaDraft, setCriteriaDraft] = useState(task.acceptanceCriteria)
 
+  // Local estimate draft so typing never snaps mid-keystroke
+  const [estimateDraft, setEstimateDraft] = useState<string | null>(null)
+  const [storyPointsDraft, setStoryPointsDraft] = useState<string | null>(null)
+
   // Subtask, comment, attachment, label inputs
   const [addingSubtask, setAddingSubtask] = useState(false)
   const [subtaskTitle, setSubtaskTitle] = useState('')
@@ -90,13 +99,30 @@ export function IssueDetailModal({
   const [deleting, setDeleting] = useState(false)
   const [archiving, setArchiving] = useState(false)
 
-  useEffect(() => {
-    function handleEsc(e: KeyboardEvent) {
-      if (e.key === 'Escape') onClose()
+  // Confirmation dialogs
+  const [confirmDeleteIssue, setConfirmDeleteIssue] = useState(false)
+  const [pendingDeleteNoteId, setPendingDeleteNoteId] = useState<string | null>(null)
+  const [confirmDiscardEdits, setConfirmDiscardEdits] = useState(false)
+
+  const modalTitleId = useId()
+  const estimateInputId = useId()
+  const pointsInputId = useId()
+  const dueDateInputId = useId()
+
+  const hasUnsavedDrafts =
+    (editingTitle && titleDraft.trim() !== task.title) ||
+    (editingDesc && descDraft.trim() !== (task.description ?? '').trim()) ||
+    (editingCriteria && criteriaDraft.trim() !== task.acceptanceCriteria.trim()) ||
+    commentText.trim().length > 0
+
+  function handleRequestClose() {
+    if (confirmDeleteIssue || pendingDeleteNoteId || confirmDiscardEdits) return
+    if (hasUnsavedDrafts) {
+      setConfirmDiscardEdits(true)
+      return
     }
-    window.addEventListener('keydown', handleEsc)
-    return () => window.removeEventListener('keydown', handleEsc)
-  }, [onClose])
+    onClose()
+  }
 
   const parentTask = task.parentTaskId
     ? projectTasks.find((t) => t.id === task.parentTaskId) ?? null
@@ -149,6 +175,32 @@ export function IssueDetailModal({
     setEditingCriteria(false)
   }
 
+  function commitEstimate() {
+    if (estimateDraft === null) return
+    const parsed = parseEstimateInput(estimateDraft)
+    if (parsed !== null && parsed > 0) {
+      const clamped = Math.max(15, parsed)
+      if (clamped !== task.estimateMinutes) {
+        onUpdateTask(task.id, { estimateMinutes: clamped })
+      }
+    }
+    setEstimateDraft(null)
+  }
+
+  function commitStoryPoints() {
+    if (storyPointsDraft === null) return
+    const trimmed = storyPointsDraft.trim()
+    if (trimmed === '') {
+      if (task.storyPoints !== null) onUpdateTask(task.id, { storyPoints: null })
+    } else {
+      const num = Math.max(0, Math.min(100, Number(trimmed)))
+      if (!Number.isNaN(num) && num !== task.storyPoints) {
+        onUpdateTask(task.id, { storyPoints: num })
+      }
+    }
+    setStoryPointsDraft(null)
+  }
+
   function toggleAssignee(memberId: string) {
     const exists = task.assignedMemberIds.includes(memberId)
     const next = exists
@@ -194,24 +246,35 @@ export function IssueDetailModal({
     setTimeout(() => setCopiedKey(false), 1400)
   }
 
-  return createPortal(
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/50 backdrop-blur-xs"
-      onClick={onClose}
-    >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="dp-popover-enter w-full max-w-5xl rounded-2xl bg-white dark:bg-[#12121a] shadow-(--dp-shadow-popover) overflow-hidden max-h-[90vh] flex flex-col"
+  async function executeDeleteTask() {
+    if (deleting) return
+    setDeleting(true)
+    setConfirmDeleteIssue(false)
+    try {
+      const deleted = await onDeleteTask(task.id)
+      if (deleted !== false) onClose()
+    } finally {
+      setDeleting(false)
+    }
+  }
+
+  return (
+    <>
+      <AccessibleModal
+        open={true}
+        onClose={handleRequestClose}
+        ariaLabelledBy={modalTitleId}
+        panelClassName="w-full max-w-5xl rounded-2xl bg-white dark:bg-[#12121a] shadow-(--dp-shadow-popover) overflow-hidden max-h-[90vh] flex flex-col"
       >
-        {/* Top Jira Breadcrumb Header */}
-        <div className="px-5 py-3 flex items-center justify-between gap-3 border-b border-zinc-100 dark:border-white/[0.06] shrink-0">
+        {/* Top Breadcrumb Header */}
+        <div className="px-4 sm:px-5 py-3 flex items-center justify-between gap-3 border-b border-zinc-100 dark:border-white/[0.06] shrink-0">
           <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400 min-w-0">
-            <span className="font-semibold text-zinc-700 dark:text-zinc-300 truncate max-w-[160px]">
+            <span className="font-semibold text-zinc-700 dark:text-zinc-300 truncate max-w-[140px] sm:max-w-[180px]">
               {project?.name ?? 'Project'}
             </span>
             {parentTask && (
               <>
-                <span>/</span>
+                <span aria-hidden="true">/</span>
                 <button
                   type="button"
                   onClick={() => onSelectTask(parentTask.id)}
@@ -222,7 +285,7 @@ export function IssueDetailModal({
                 </button>
               </>
             )}
-            <span>/</span>
+            <span aria-hidden="true">/</span>
             <div className="inline-flex items-center gap-1.5">
               {permissions.canEditTask ? (
                 <Select
@@ -250,6 +313,7 @@ export function IssueDetailModal({
                 type="button"
                 onClick={copyKey}
                 title="Copy issue key"
+                aria-label={`Copy issue key ${task.code}`}
                 className="font-mono font-bold text-[#6d25da] dark:text-[#c5a8f0] hover:underline cursor-pointer"
               >
                 {copiedKey ? 'Copied!' : task.code}
@@ -257,10 +321,11 @@ export function IssueDetailModal({
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1 shrink-0">
             {permissions.canDeleteTask && onArchiveTask && (
               <button
                 type="button"
+                aria-label={task.isArchived ? 'Restore archived issue' : 'Archive issue'}
                 title={task.isArchived ? 'Restore archived issue' : 'Archive issue'}
                 disabled={archiving}
                 onClick={async () => {
@@ -273,13 +338,13 @@ export function IssueDetailModal({
                     setArchiving(false)
                   }
                 }}
-                className={`p-1.5 rounded-lg transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                className={`h-8 w-8 inline-flex items-center justify-center rounded-lg transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                   task.isArchived
                     ? 'bg-amber-100 text-amber-700 hover:bg-amber-200 dark:bg-amber-950/60 dark:text-amber-300'
                     : 'text-zinc-400 hover:bg-amber-50 hover:text-amber-600 dark:hover:bg-amber-950/60 dark:hover:text-amber-300'
                 }`}
               >
-                <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+                <svg aria-hidden="true" className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
                   <rect width="20" height="5" x="2" y="3" rx="1" />
                   <path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" />
                   <path d="M10 12h4" />
@@ -289,32 +354,32 @@ export function IssueDetailModal({
             {permissions.canDeleteTask && (
               <button
                 type="button"
+                aria-label={`Delete issue ${task.code}`}
                 title="Delete issue"
                 disabled={deleting}
-                onClick={async () => {
-                  if (deleting) return
-                  setDeleting(true)
-                  try {
-                    const deleted = await onDeleteTask(task.id)
-                    if (deleted !== false) onClose()
-                  } finally {
-                    setDeleting(false)
-                  }
-                }}
-                className="p-1.5 rounded-lg text-zinc-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/60 dark:hover:text-rose-300 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                onClick={() => setConfirmDeleteIssue(true)}
+                className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-zinc-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/60 dark:hover:text-rose-300 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+                <svg aria-hidden="true" className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
                   <path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
                 </svg>
               </button>
             )}
+
+            {permissions.canDeleteTask && (
+              <span
+                aria-hidden="true"
+                className="h-5 w-px bg-zinc-200 dark:bg-white/10 mx-1"
+              />
+            )}
+
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleRequestClose}
               aria-label="Close issue detail"
-              className="p-1.5 rounded-lg text-zinc-400 hover:bg-zinc-100 hover:text-zinc-800 dark:hover:bg-white/[0.07] dark:hover:text-white transition cursor-pointer"
+              className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-100 hover:text-zinc-800 dark:hover:bg-white/[0.07] dark:hover:text-white transition cursor-pointer"
             >
-              <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+              <svg aria-hidden="true" className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
                 <path d="M18 6 6 18M6 6l12 12" />
               </svg>
             </button>
@@ -322,9 +387,9 @@ export function IssueDetailModal({
         </div>
 
         {task.isArchived && (
-          <div className="px-5 py-2 bg-amber-50 dark:bg-amber-950/40 border-b border-amber-200 dark:border-amber-900/60 flex items-center justify-between gap-3 text-xs">
+          <div className="px-5 py-2 bg-amber-50 dark:bg-amber-950/40 border-b border-amber-200 dark:border-amber-900/60 flex items-center justify-between gap-3 text-xs shrink-0">
             <span className="text-amber-800 dark:text-amber-200 font-medium">
-              This issue is archived and hidden from active boards. Logged time & billing history remain preserved.
+              This issue is archived and hidden from active boards. Logged time &amp; billing history remain preserved.
             </span>
             {permissions.canDeleteTask && onArchiveTask && (
               <button
@@ -347,21 +412,27 @@ export function IssueDetailModal({
           </div>
         )}
 
-        {/* Wide 2-Pane Body */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 flex-1 min-h-0 overflow-hidden">
+        {/* Responsive 2-Pane Body: single smooth scroll on < lg, dual independent scroll panes on lg+ */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 flex-1 min-h-0 overflow-y-auto lg:overflow-hidden">
           {/* LEFT PANE: Main Work Area */}
-          <div className="lg:col-span-8 p-6 space-y-6 overflow-y-auto">
+          <div className="lg:col-span-8 p-5 sm:p-6 space-y-6 lg:overflow-y-auto">
             {/* Inline Editable Title */}
             <div>
               {editingTitle && permissions.canEditTask ? (
                 <div className="space-y-2">
                   <input
                     type="text"
+                    aria-label="Edit issue title"
                     value={titleDraft}
                     onChange={(e) => setTitleDraft(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter') saveTitle()
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        saveTitle()
+                      }
                       if (e.key === 'Escape') {
+                        e.preventDefault()
+                        e.stopPropagation()
                         setTitleDraft(task.title)
                         setEditingTitle(false)
                       }
@@ -391,12 +462,14 @@ export function IssueDetailModal({
                 </div>
               ) : (
                 <h2
+                  id={modalTitleId}
                   onClick={() => permissions.canEditTask && setEditingTitle(true)}
                   title={permissions.canEditTask ? 'Click to edit title' : undefined}
-                  className={`text-xl font-bold text-zinc-900 dark:text-white leading-snug rounded-lg px-2 py-1 -mx-2 transition ${permissions.canEditTask
+                  className={`text-xl font-bold text-zinc-900 dark:text-white leading-snug rounded-lg px-2 py-1 -mx-2 transition ${
+                    permissions.canEditTask
                       ? 'hover:bg-zinc-100/80 dark:hover:bg-white/[0.04] cursor-text'
                       : ''
-                    }`}
+                  }`}
                 >
                   {task.title}
                 </h2>
@@ -423,8 +496,17 @@ export function IssueDetailModal({
                 <div className="space-y-2">
                   <textarea
                     rows={4}
+                    aria-label="Edit issue description"
                     value={descDraft}
                     onChange={(e) => setDescDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        e.preventDefault()
+                        e.stopPropagation()
+                        setDescDraft(task.description ?? '')
+                        setEditingDesc(false)
+                      }
+                    }}
                     placeholder="Add technical specifications, context, or reproduction steps..."
                     autoFocus
                     className="w-full px-3 py-2 text-xs resize-y"
@@ -452,10 +534,11 @@ export function IssueDetailModal({
               ) : (
                 <div
                   onClick={() => permissions.canEditTask && setEditingDesc(true)}
-                  className={`rounded-xl px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap transition ${task.description?.trim()
+                  className={`rounded-xl px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap transition ${
+                    task.description?.trim()
                       ? 'bg-zinc-50/90 dark:bg-white/[0.03] text-zinc-700 dark:text-zinc-300'
                       : 'bg-zinc-50/50 dark:bg-white/[0.02] text-zinc-400 italic'
-                    } ${permissions.canEditTask ? 'hover:bg-zinc-100/80 dark:hover:bg-white/[0.05] cursor-text' : ''}`}
+                  } ${permissions.canEditTask ? 'hover:bg-zinc-100/80 dark:hover:bg-white/[0.05] cursor-text' : ''}`}
                 >
                   {task.description?.trim() || 'Add a detailed description...'}
                 </div>
@@ -482,8 +565,17 @@ export function IssueDetailModal({
                 <div className="space-y-2">
                   <textarea
                     rows={3}
+                    aria-label="Edit acceptance criteria"
                     value={criteriaDraft}
                     onChange={(e) => setCriteriaDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        e.preventDefault()
+                        e.stopPropagation()
+                        setCriteriaDraft(task.acceptanceCriteria)
+                        setEditingCriteria(false)
+                      }
+                    }}
                     autoFocus
                     className="w-full px-3 py-2 text-xs resize-y"
                   />
@@ -510,8 +602,11 @@ export function IssueDetailModal({
               ) : (
                 <div
                   onClick={() => permissions.canEditTask && setEditingCriteria(true)}
-                  className={`rounded-xl px-3.5 py-2.5 text-xs text-zinc-700 dark:text-zinc-300 bg-zinc-50/90 dark:bg-white/[0.03] leading-relaxed whitespace-pre-wrap ${permissions.canEditTask ? 'hover:bg-zinc-100/80 dark:hover:bg-white/[0.05] cursor-text' : ''
-                    }`}
+                  className={`rounded-xl px-3.5 py-2.5 text-xs text-zinc-700 dark:text-zinc-300 bg-zinc-50/90 dark:bg-white/[0.03] leading-relaxed whitespace-pre-wrap ${
+                    permissions.canEditTask
+                      ? 'hover:bg-zinc-100/80 dark:hover:bg-white/[0.05] cursor-text'
+                      : ''
+                  }`}
                 >
                   {task.acceptanceCriteria || 'No acceptance criteria specified.'}
                 </div>
@@ -521,11 +616,9 @@ export function IssueDetailModal({
             {/* Child Subtasks Tree */}
             <div className="space-y-2.5 pt-2 border-t border-zinc-100 dark:border-white/[0.06]">
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-                    Child Issues / Subtasks ({subtasksDone}/{subtasks.length})
-                  </span>
-                </div>
+                <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                  Child Issues / Subtasks ({subtasksDone}/{subtasks.length})
+                </span>
                 {permissions.canCreateTask && (
                   <button
                     type="button"
@@ -563,12 +656,13 @@ export function IssueDetailModal({
                         <div className="flex items-center gap-2 min-w-0">
                           <input
                             type="checkbox"
+                            aria-label={`Mark ${sub.code} as ${isDone ? 'active' : 'done'}`}
                             checked={isDone}
                             disabled={!permissions.canChangeTaskStatus}
                             onChange={() =>
                               onUpdateTask(sub.id, { status: isDone ? 'active' : 'done' })
                             }
-                            className="h-3.5 w-3.5 rounded cursor-pointer"
+                            className="h-4 w-4 rounded cursor-pointer"
                           />
                           <button
                             type="button"
@@ -579,10 +673,11 @@ export function IssueDetailModal({
                               {sub.code}
                             </span>
                             <span
-                              className={`font-medium truncate ${isDone
+                              className={`font-medium truncate ${
+                                isDone
                                   ? 'line-through text-zinc-400 dark:text-zinc-500'
                                   : 'text-zinc-800 dark:text-zinc-200'
-                                }`}
+                              }`}
                             >
                               {sub.title}
                             </span>
@@ -604,10 +699,19 @@ export function IssueDetailModal({
                 <form onSubmit={handleAddSubtaskSubmit} className="flex items-center gap-2">
                   <input
                     type="text"
+                    aria-label="Subtask title"
                     autoFocus
                     placeholder="Subtask title..."
                     value={subtaskTitle}
                     onChange={(e) => setSubtaskTitle(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        e.preventDefault()
+                        e.stopPropagation()
+                        setAddingSubtask(false)
+                        setSubtaskTitle('')
+                      }
+                    }}
                     className="flex-1 px-3 py-1.5 text-xs"
                   />
                   <button
@@ -619,7 +723,10 @@ export function IssueDetailModal({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setAddingSubtask(false)}
+                    onClick={() => {
+                      setAddingSubtask(false)
+                      setSubtaskTitle('')
+                    }}
                     className="px-2.5 py-1.5 rounded-lg bg-zinc-100 dark:bg-white/[0.07] text-xs text-zinc-600 dark:text-zinc-300 cursor-pointer"
                   >
                     Cancel
@@ -662,58 +769,86 @@ export function IssueDetailModal({
                   {task.attachments.map((att) => (
                     <div
                       key={att}
-                      className="flex items-center gap-2 text-xs font-mono px-3 py-1.5 rounded-lg bg-zinc-50 dark:bg-white/[0.04] text-zinc-700 dark:text-zinc-300 truncate"
+                      className="flex items-center justify-between gap-2 text-xs font-mono px-3 py-1.5 rounded-lg bg-zinc-50 dark:bg-white/[0.04] text-zinc-700 dark:text-zinc-300"
                     >
-                      <span className="shrink-0">📎</span>
-                      {att.startsWith('http://') || att.startsWith('https://') ? (
-                        <a
-                          href={att}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-[#6d25da] dark:text-[#c5a8f0] hover:underline truncate"
+                      <div className="flex items-center gap-2 min-w-0">
+                        <svg
+                          aria-hidden="true"
+                          className="w-3.5 h-3.5 text-zinc-400 shrink-0"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth={2}
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
                         >
-                          {att}
-                        </a>
-                      ) : (
-                        <span className="truncate">{att}</span>
+                          <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                        </svg>
+                        {att.startsWith('http://') || att.startsWith('https://') ? (
+                          <a
+                            href={att}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-[#6d25da] dark:text-[#c5a8f0] hover:underline truncate"
+                          >
+                            {att}
+                          </a>
+                        ) : (
+                          <span className="truncate">{att}</span>
+                        )}
+                      </div>
+                      {permissions.canEditTask && (
+                        <button
+                          type="button"
+                          aria-label={`Remove attachment ${att}`}
+                          title="Remove attachment"
+                          onClick={() => onRemoveAttachment(task.id, att)}
+                          className="h-6 w-6 shrink-0 rounded-md inline-flex items-center justify-center text-zinc-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                        >
+                          ×
+                        </button>
                       )}
                     </div>
                   ))}
                 </div>
               )}
 
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  placeholder="Paste GitHub PR, Figma, or spec URL..."
-                  value={attachmentUrl}
-                  onChange={(e) => setAttachmentUrl(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && attachmentUrl.trim()) {
-                      e.preventDefault()
+              {permissions.canEditTask && (
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    aria-label="Attachment or reference URL"
+                    placeholder="Paste GitHub PR, Figma, or spec URL..."
+                    value={attachmentUrl}
+                    onChange={(e) => setAttachmentUrl(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && attachmentUrl.trim()) {
+                        e.preventDefault()
+                        onAddAttachment(task.id, attachmentUrl.trim())
+                        setAttachmentUrl('')
+                      }
+                    }}
+                    className="flex-1 px-3 py-1.5 text-xs"
+                  />
+                  <button
+                    type="button"
+                    disabled={!attachmentUrl.trim()}
+                    onClick={() => {
+                      if (!attachmentUrl.trim()) return
                       onAddAttachment(task.id, attachmentUrl.trim())
                       setAttachmentUrl('')
-                    }
-                  }}
-                  className="flex-1 px-3 py-1.5 text-xs"
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (!attachmentUrl.trim()) return
-                    onAddAttachment(task.id, attachmentUrl.trim())
-                    setAttachmentUrl('')
-                  }}
-                  className="px-3 py-1.5 rounded-lg bg-zinc-100 hover:bg-zinc-200 dark:bg-white/[0.07] dark:hover:bg-white/[0.12] text-xs font-semibold text-zinc-700 dark:text-zinc-200 cursor-pointer"
-                >
-                  Attach
-                </button>
-              </div>
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-zinc-100 hover:bg-zinc-200 dark:bg-white/[0.07] dark:hover:bg-white/[0.12] disabled:opacity-45 text-xs font-semibold text-zinc-700 dark:text-zinc-200 cursor-pointer"
+                  >
+                    Attach
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* Activity Tabs: Comments / Work Logs / History */}
             <div className="space-y-3 pt-3 border-t border-zinc-100 dark:border-white/[0.06]">
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Issue activity">
                 <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mr-2">
                   Activity
                 </span>
@@ -727,11 +862,14 @@ export function IssueDetailModal({
                   <button
                     key={tabId}
                     type="button"
+                    role="tab"
+                    aria-selected={activityTab === tabId}
                     onClick={() => setActivityTab(tabId)}
-                    className={`px-2.5 py-1 rounded-lg text-[11.5px] font-semibold transition cursor-pointer ${activityTab === tabId
+                    className={`px-2.5 py-1 rounded-lg text-[11.5px] font-semibold transition cursor-pointer ${
+                      activityTab === tabId
                         ? 'bg-[#6d25da]/12 text-[#6d25da] dark:bg-[#6d25da]/25 dark:text-[#d8c4f8]'
                         : 'text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-white/[0.05]'
-                      }`}
+                    }`}
                   >
                     {label}
                   </button>
@@ -743,6 +881,7 @@ export function IssueDetailModal({
                   <form onSubmit={handlePostComment} className="space-y-2">
                     <textarea
                       rows={2}
+                      aria-label="Write a comment"
                       placeholder="Write a comment or update... (Ctrl/Cmd + Enter to post)"
                       value={commentText}
                       onChange={(e) => setCommentText(e.target.value)}
@@ -788,7 +927,7 @@ export function IssueDetailModal({
                             {(note.authorId === activeUser.id || permissions.canDeleteTask) && (
                               <button
                                 type="button"
-                                onClick={() => onDeleteNote(task.id, note.id)}
+                                onClick={() => setPendingDeleteNoteId(note.id)}
                                 className="text-[10.5px] text-zinc-400 hover:text-rose-500 cursor-pointer"
                               >
                                 Delete
@@ -872,8 +1011,8 @@ export function IssueDetailModal({
             </div>
           </div>
 
-          {/* RIGHT PANE: Structured Jira Properties Sidebar */}
-          <div className="lg:col-span-4 bg-zinc-50/90 dark:bg-[#0e0e14] p-5 border-t lg:border-t-0 lg:border-l border-zinc-100 dark:border-white/[0.06] overflow-y-auto space-y-5">
+          {/* RIGHT PANE: Structured Properties Sidebar */}
+          <div className="lg:col-span-4 bg-zinc-50/90 dark:bg-[#0e0e14] p-5 border-t lg:border-t-0 lg:border-l border-zinc-100 dark:border-white/[0.06] lg:overflow-y-auto space-y-5">
             {/* Primary Workflow Actions */}
             <div className="space-y-2.5">
               <div className="flex items-center gap-2">
@@ -884,8 +1023,9 @@ export function IssueDetailModal({
                   onChange={(e) =>
                     onUpdateTask(task.id, { status: e.target.value as TaskRecord['status'] })
                   }
-                  className={`flex-1 font-semibold ${!permissions.canChangeTaskStatus ? 'opacity-60 cursor-not-allowed' : ''
-                    }`}
+                  className={`flex-1 font-semibold ${
+                    !permissions.canChangeTaskStatus ? 'opacity-60 cursor-not-allowed' : ''
+                  }`}
                 >
                   {BOARD_COLUMNS.map((c) => (
                     <option key={c.status} value={c.status}>
@@ -894,29 +1034,39 @@ export function IssueDetailModal({
                   ))}
                 </Select>
 
-                {permissions.canApproveTask &&
-                  (task.status === 'review' || task.status === 'active') && (
-                    <button
-                      type="button"
-                      onClick={() => onApproveTask(task)}
-                      title="Verify acceptance criteria & mark Done"
-                      className="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white shrink-0 cursor-pointer"
-                    >
-                      ✓ Sign-off
-                    </button>
-                  )}
+                {permissions.canApproveTask && task.status === 'review' && (
+                  <button
+                    type="button"
+                    onClick={() => onApproveTask(task)}
+                    title="Verify acceptance criteria & mark Done"
+                    className="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white shrink-0 cursor-pointer"
+                  >
+                    ✓ Sign-off
+                  </button>
+                )}
               </div>
 
               {permissions.canTrackTimer && (
                 <button
                   type="button"
-                  onClick={() => {
+                  onClick={() =>
                     onLaunchTimer(task.projectId, task.id, task.defaultWorkMode)
-                    onClose()
-                  }}
-                  className="w-full py-2.5 rounded-xl bg-[#6d25da] hover:bg-[#581eae] text-xs font-semibold text-white shadow-sm shadow-[#6d25da]/25 transition cursor-pointer"
+                  }
+                  className="w-full py-2.5 rounded-xl bg-[#6d25da] hover:bg-[#581eae] text-xs font-semibold text-white shadow-sm shadow-[#6d25da]/25 transition cursor-pointer inline-flex items-center justify-center gap-1.5"
                 >
-                  ▶ Start Focus Timer ({task.defaultWorkMode})
+                  {isTimerActive ? (
+                    <>
+                      <span className="h-2 w-2 rounded-full bg-white animate-pulse" />
+                      <span>Timer Running ({task.defaultWorkMode})</span>
+                    </>
+                  ) : (
+                    <>
+                      <svg aria-hidden="true" className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor">
+                        <polygon points="6 4 20 12 6 20 6 4" />
+                      </svg>
+                      <span>Start Focus Timer ({task.defaultWorkMode})</span>
+                    </>
+                  )}
                 </button>
               )}
             </div>
@@ -928,20 +1078,24 @@ export function IssueDetailModal({
                   Time Tracking
                 </span>
                 <span
-                  className={`font-mono font-semibold ${isOverEstimate ? 'text-rose-600 dark:text-rose-400' : 'text-[#6d25da] dark:text-[#c5a8f0]'
-                    }`}
+                  className={`font-mono font-semibold ${
+                    isOverEstimate
+                      ? 'text-rose-600 dark:text-rose-400'
+                      : 'text-[#6d25da] dark:text-[#c5a8f0]'
+                  }`}
                 >
                   {progressPct}%
                 </span>
               </div>
               <div className="h-2 w-full rounded-full bg-zinc-100 dark:bg-white/[0.07] overflow-hidden">
                 <div
-                  className={`h-full rounded-full transition-all duration-300 ${isOverEstimate
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    isOverEstimate
                       ? 'bg-rose-500'
                       : task.status === 'done'
                         ? 'bg-emerald-500'
                         : 'bg-[#6d25da]'
-                    }`}
+                  }`}
                   style={{ width: `${progressPct}%` }}
                 />
               </div>
@@ -978,6 +1132,7 @@ export function IssueDetailModal({
                 <span className="col-span-2 text-zinc-500 dark:text-zinc-400">Priority</span>
                 <div className="col-span-3">
                   <Select
+                    aria-label="Issue priority"
                     value={task.priority}
                     disabled={!permissions.canEditTask}
                     onChange={(e) =>
@@ -999,6 +1154,7 @@ export function IssueDetailModal({
                 <span className="col-span-2 text-zinc-500 dark:text-zinc-400">Sprint</span>
                 <div className="col-span-3">
                   <Select
+                    aria-label="Issue sprint"
                     value={task.sprintId ?? ''}
                     disabled={!permissions.canEditTask}
                     onChange={(e) =>
@@ -1021,6 +1177,7 @@ export function IssueDetailModal({
                 <span className="col-span-2 text-zinc-500 dark:text-zinc-400">Parent</span>
                 <div className="col-span-3">
                   <Select
+                    aria-label="Parent issue or epic"
                     value={task.parentTaskId ?? ''}
                     disabled={!permissions.canEditTask}
                     onChange={(e) =>
@@ -1040,41 +1197,85 @@ export function IssueDetailModal({
                 </div>
               </div>
 
-              {/* Estimate & Story Points */}
+              {/* Estimate (supports both minutes and human formats like "2h", "1.5h", "90m") */}
               <div className="grid grid-cols-5 items-center gap-2">
-                <span className="col-span-2 text-zinc-500 dark:text-zinc-400">Estimate (m)</span>
+                <label
+                  htmlFor={estimateInputId}
+                  className="col-span-2 text-zinc-500 dark:text-zinc-400"
+                >
+                  Estimate
+                  <span className="block text-[10px] font-mono text-zinc-400">
+                    {formatDuration(task.estimateMinutes)}
+                  </span>
+                </label>
                 <div className="col-span-3">
                   <input
-                    type="number"
-                    min={15}
-                    step={15}
+                    id={estimateInputId}
+                    type="text"
                     disabled={!permissions.canEditTask}
-                    value={task.estimateMinutes}
-                    onChange={(e) =>
-                      onUpdateTask(task.id, {
-                        estimateMinutes: Math.max(15, Number(e.target.value) || 15),
-                      })
+                    placeholder="e.g. 2h or 90m"
+                    value={
+                      estimateDraft !== null
+                        ? estimateDraft
+                        : formatDuration(task.estimateMinutes)
                     }
+                    onFocus={() => setEstimateDraft(formatDuration(task.estimateMinutes))}
+                    onChange={(e) => setEstimateDraft(e.target.value)}
+                    onBlur={commitEstimate}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        commitEstimate()
+                        ;(e.target as HTMLInputElement).blur()
+                      }
+                      if (e.key === 'Escape') {
+                        e.preventDefault()
+                        e.stopPropagation()
+                        setEstimateDraft(null)
+                        ;(e.target as HTMLInputElement).blur()
+                      }
+                    }}
                     className="w-full !py-1 !px-2.5 text-xs font-mono"
                   />
                 </div>
               </div>
 
               <div className="grid grid-cols-5 items-center gap-2">
-                <span className="col-span-2 text-zinc-500 dark:text-zinc-400">Story Points</span>
+                <label
+                  htmlFor={pointsInputId}
+                  className="col-span-2 text-zinc-500 dark:text-zinc-400"
+                >
+                  Story Points
+                </label>
                 <div className="col-span-3">
                   <input
+                    id={pointsInputId}
                     type="number"
                     min={0}
                     max={100}
                     placeholder="-"
                     disabled={!permissions.canEditTask}
-                    value={task.storyPoints ?? ''}
-                    onChange={(e) =>
-                      onUpdateTask(task.id, {
-                        storyPoints: e.target.value === '' ? null : Number(e.target.value),
-                      })
+                    value={
+                      storyPointsDraft !== null
+                        ? storyPointsDraft
+                        : task.storyPoints ?? ''
                     }
+                    onFocus={() =>
+                      setStoryPointsDraft(
+                        task.storyPoints !== null && task.storyPoints !== undefined
+                          ? String(task.storyPoints)
+                          : ''
+                      )
+                    }
+                    onChange={(e) => setStoryPointsDraft(e.target.value)}
+                    onBlur={commitStoryPoints}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        commitStoryPoints()
+                        ;(e.target as HTMLInputElement).blur()
+                      }
+                    }}
                     className="w-full !py-1 !px-2.5 text-xs font-mono"
                   />
                 </div>
@@ -1085,6 +1286,7 @@ export function IssueDetailModal({
                 <span className="col-span-2 text-zinc-500 dark:text-zinc-400">Work Mode</span>
                 <div className="col-span-3">
                   <Select
+                    aria-label="Default work mode"
                     value={task.defaultWorkMode}
                     disabled={!permissions.canEditTask}
                     onChange={(e) =>
@@ -1103,14 +1305,18 @@ export function IssueDetailModal({
 
               {/* Due Date */}
               <div className="grid grid-cols-5 items-center gap-2">
-                <span className="col-span-2 text-zinc-500 dark:text-zinc-400">
+                <label
+                  htmlFor={dueDateInputId}
+                  className="col-span-2 text-zinc-500 dark:text-zinc-400"
+                >
                   Due Date
                   {overdue && (
                     <span className="block text-[10px] font-semibold text-rose-500">Overdue</span>
                   )}
-                </span>
+                </label>
                 <div className="col-span-3">
                   <input
+                    id={dueDateInputId}
                     type="date"
                     disabled={!permissions.canEditTask}
                     value={task.dueDate || ''}
@@ -1153,8 +1359,9 @@ export function IssueDetailModal({
                       {permissions.canEditTask && (
                         <button
                           type="button"
+                          aria-label={`Remove label ${lbl}`}
                           onClick={() => removeLabel(lbl)}
-                          className="hover:text-rose-500 cursor-pointer"
+                          className="h-4 w-4 rounded inline-flex items-center justify-center hover:text-rose-500 cursor-pointer"
                         >
                           ×
                         </button>
@@ -1166,6 +1373,7 @@ export function IssueDetailModal({
                   <form onSubmit={handleAddLabel} className="flex items-center gap-1.5">
                     <input
                       type="text"
+                      aria-label="Add label"
                       placeholder="Add label..."
                       value={labelDraft}
                       onChange={(e) => setLabelDraft(e.target.value)}
@@ -1173,6 +1381,7 @@ export function IssueDetailModal({
                     />
                     <button
                       type="submit"
+                      aria-label="Add label"
                       className="px-2.5 py-1 rounded-lg bg-zinc-200/80 dark:bg-white/[0.08] text-[11px] font-semibold text-zinc-700 dark:text-zinc-200 cursor-pointer"
                     >
                       +
@@ -1184,7 +1393,7 @@ export function IssueDetailModal({
               {/* Assignees */}
               <div className="pt-2 border-t border-zinc-200/70 dark:border-white/[0.06] space-y-2">
                 <div className="text-zinc-500 dark:text-zinc-400 font-medium">
-                  Assignees (Active Profiles Only)
+                  Assignees
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {activeMembers.map((m) => {
@@ -1205,11 +1414,13 @@ export function IssueDetailModal({
                       <button
                         key={m.id}
                         type="button"
+                        aria-pressed={assigned}
                         onClick={() => toggleAssignee(m.id)}
-                        className={`inline-flex items-center gap-1.5 pl-1 pr-2 py-0.5 rounded-full text-[11px] font-medium transition cursor-pointer ${assigned
+                        className={`inline-flex items-center gap-1.5 pl-1 pr-2 py-0.5 rounded-full text-[11px] font-medium transition cursor-pointer ${
+                          assigned
                             ? 'bg-[#f4effc] dark:bg-[#6d25da]/22 text-[#581eae] dark:text-[#d8c4f8] ring-1 ring-[#6d25da]/25'
                             : 'bg-white dark:bg-white/[0.05] text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
-                          }`}
+                        }`}
                       >
                         <MemberAvatar name={m.name} id={m.id} size="xs" />
                         <span>{m.name}</span>
@@ -1229,8 +1440,52 @@ export function IssueDetailModal({
             </div>
           </div>
         </div>
-      </div>
-    </div>,
-    document.body
+      </AccessibleModal>
+
+      {/* Delete Issue Confirmation */}
+      <ConfirmDialog
+        open={confirmDeleteIssue}
+        title={`Delete ${task.code}?`}
+        description={`Are you sure you want to delete "${task.title}"? If this issue has logged sessions or timesheets, you'll be prompted to safely archive it instead.`}
+        confirmLabel="Delete Issue"
+        cancelLabel="Cancel"
+        tone="danger"
+        busy={deleting}
+        onConfirm={() => void executeDeleteTask()}
+        onCancel={() => setConfirmDeleteIssue(false)}
+      />
+
+      {/* Delete Comment Confirmation */}
+      <ConfirmDialog
+        open={Boolean(pendingDeleteNoteId)}
+        title="Delete comment?"
+        description="This comment will be permanently removed from the issue discussion."
+        confirmLabel="Delete Comment"
+        cancelLabel="Cancel"
+        tone="danger"
+        onConfirm={() => {
+          if (pendingDeleteNoteId) {
+            onDeleteNote(task.id, pendingDeleteNoteId)
+          }
+          setPendingDeleteNoteId(null)
+        }}
+        onCancel={() => setPendingDeleteNoteId(null)}
+      />
+
+      {/* Unsaved Drafts Confirmation */}
+      <ConfirmDialog
+        open={confirmDiscardEdits}
+        title="Discard unsaved changes?"
+        description="You have unsaved edits or an unposted comment on this issue. Closing now will discard them."
+        confirmLabel="Discard"
+        cancelLabel="Keep Editing"
+        tone="warning"
+        onConfirm={() => {
+          setConfirmDiscardEdits(false)
+          onClose()
+        }}
+        onCancel={() => setConfirmDiscardEdits(false)}
+      />
+    </>
   )
 }
